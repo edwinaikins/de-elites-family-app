@@ -1154,7 +1154,16 @@ export default function MemberPortalModal() {
                             {member.duesAmount > 0 ? `${member.currency} ${member.duesAmount.toFixed(2)}` : 'Not configured'}
                           </span>
                         </div>
-                        {member.duesAmount > 0 && (
+                        {/* Gated on EITHER dues type, not just Welfare Dues — this is the
+                            one shared month picker both the Welfare Dues and Executive
+                            Dues panels read `selectedPeriod` from (see the balance-fetch
+                            effect above). Gating it on member.duesAmount alone meant an
+                            executive with no separate Welfare Dues configured (duesAmount
+                            === 0) had no way to navigate off the current month at all —
+                            so if they owed Executive Dues from a prior month, there was
+                            no control to select that month and no "Pay" button ever
+                            appeared for it. */}
+                        {(member.duesAmount > 0 || member.executiveDuesAmount > 0) && (
                           <div className="flex flex-col items-end gap-1">
                             <input
                               type="month"
@@ -1167,7 +1176,7 @@ export default function MemberPortalModal() {
                                 since a bare native month-picker doesn't hint that jumping
                                 forward is allowed (or why you'd want to). */}
                             <span className="text-[9px] text-gray-600 uppercase tracking-wider font-semibold">
-                              Pick a future month to pay dues in advance
+                              Pick a month to pay dues for — past (owed) or future (in advance)
                             </span>
                           </div>
                         )}
