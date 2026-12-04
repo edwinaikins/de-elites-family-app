@@ -345,6 +345,47 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
     }
   }, [isOpen, activeTab]);
 
+  // The sidebar's per-module count badges (Applications, Member Accounts,
+  // Payments, Signup Requests, Expenditure) read straight off these arrays,
+  // but each one above is only fetched once its own tab is clicked — so the
+  // badges sat at 0 until the admin happened to visit every tab. Fetch all
+  // five as soon as the CMS modal opens so the counters are correct right
+  // away. The tab-triggered effects above are left in place so switching
+  // tabs still refreshes with the latest data.
+  React.useEffect(() => {
+    if (!isOpen) return;
+    setApplicationsLoading(true);
+    setApplicationsError(null);
+    fetchMemberApplications()
+      .then(setApplications)
+      .catch((err: any) => setApplicationsError(err.message || 'Failed to load applications'))
+      .finally(() => setApplicationsLoading(false));
+
+    loadMemberAccounts();
+
+    setPaymentsLoading(true);
+    setPaymentsError(null);
+    fetchAllPaymentsAdmin()
+      .then(setPayments)
+      .catch((err: any) => setPaymentsError(err.message || 'Failed to load payments'))
+      .finally(() => setPaymentsLoading(false));
+
+    setSignupRequestsLoading(true);
+    setSignupRequestsError(null);
+    fetchSignupRequests()
+      .then(setSignupRequests)
+      .catch((err: any) => setSignupRequestsError(err.message || 'Failed to load signup requests'))
+      .finally(() => setSignupRequestsLoading(false));
+
+    setExpendituresLoading(true);
+    setExpendituresError(null);
+    fetchExpenditures()
+      .then(setExpenditures)
+      .catch((err: any) => setExpendituresError(err.message || 'Failed to load expenditures'))
+      .finally(() => setExpendituresLoading(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
   const handleApproveSignupRequest = async (r: MemberSignupRequest) => {
     setSignupRequestNotice(null);
     setDecidingSignupRequestId(r.id);
@@ -1454,7 +1495,7 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
         <div className="flex-1 flex overflow-hidden">
           
           {/* LEFT Sidebar: Categories list */}
-          <aside className="w-64 bg-jet-black border-r border-gray-900 flex flex-col justify-between shrink-0">
+          <aside className="w-64 bg-jet-black border-r border-gray-900 flex flex-col justify-between shrink-0 overflow-y-auto">
             <div className="p-4 space-y-1">
               <span className="font-sans text-[9px] font-black uppercase tracking-[0.3em] text-gray-600 block px-2 mb-3">
                 Content Modules
