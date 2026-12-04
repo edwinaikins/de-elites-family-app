@@ -11,10 +11,11 @@ import { useEventRsvp } from '../hooks/useEventRsvp';
 import { usePaymentsConfig } from '../hooks/usePaymentsConfig';
 import { EliteEvent, EventRsvpResponse } from '../types';
 import { consumeDeepLinkId } from '../lib/share';
-import { initializeGuestEventPayment, verifyGuestEventPayment } from '../lib/cmsClient';
+import { initializeGuestEventPayment, verifyGuestEventPayment, fetchGuestEventProgress, GuestEventProgress } from '../lib/cmsClient';
 import { payWithPaystack } from '../lib/paystack';
 import ShareButton from './ShareButton';
 import EventTierFields from './EventTierFields';
+import EventAmountField from './EventAmountField';
 import EventTierCheckoutModal from './EventTierCheckoutModal';
 
 const RSVP_LABEL: Record<EventRsvpResponse, string> = { yes: 'Yes, Attending', no: 'Not Attending', maybe: 'Maybe' };
@@ -38,7 +39,7 @@ const eventDisplayAmount = (event: EliteEvent): number | null => {
 export default function Events() {
   const { events } = useCms();
   const { member, openPortal } = useMemberAuth();
-  const { paidEventIds, payingId, errorById, payForEvent } = useEventPayments();
+  const { paidEventIds, progressByEventId, payingId, errorById, payForEvent } = useEventPayments(events);
   const { rsvpByEventId, submittingId: rsvpSubmittingId, errorById: rsvpErrorById, rsvpForEvent } = useEventRsvp();
   const { mock: mockPayments } = usePaymentsConfig();
   const [galleryEvent, setGalleryEvent] = useState<EliteEvent | null>(null);
@@ -60,11 +61,27 @@ export default function Events() {
   const [guestSubmitting, setGuestSubmitting] = useState(false);
   const [guestError, setGuestError] = useState('');
   const [guestSuccessEventId, setGuestSuccessEventId] = useState<string | null>(null);
+  // A guest can pay in installments too — once they type an email that's
+  // already made a payment toward this event, this holds what they've paid
+  // so far / what's left, so the form can lock in their category and
+  // prefill the remaining amount instead of starting them over.
+  const [guestProgress, setGuestProgress] = useState<GuestEventProgress | null>(null);
 
-  // Logged-in member checkout for a tiered ("minimum contribution") event —
-  // collects category + amount via EventTierCheckoutModal, then hands off
-  // to the same payForEvent/Paystack flow a flat-price event uses.
+  // Logged-in member checkout for a paid event (flat price or tiered) —
+  // collects the amount (and category, for a fresh tiered event) via
+  // EventTierCheckoutModal, then hands off to the same payForEvent/Paystack
+  // flow either way.
   const [memberTierEvent, setMemberTierEvent] = useState<EliteEvent | null>(null);
+
+  const openGuestCheckout = (event: EliteEvent) => {
+    setGuestCheckoutEvent(event);
+    // A flat-price event's full amount is known upfront — prefill it so the
+    // field isn't just blank; a tiered event waits for a category pick (or
+    // an email lookup) to know what to suggest.
+    if (!event.priceTiers || event.priceTiers.length === 0) {
+      setGuestAmount((event.price || 0).toFixed(2));
+    }
+  };
 
   const closeGuestCheckout = () => {
     setGuestCheckoutEvent(null);
@@ -74,6 +91,32 @@ export default function Events() {
     setGuestTierId('');
     setGuestAmount('');
     setGuestError('');
+    setGuestProgress(null);
+  };
+
+  // Looks up what this email has already paid toward the open guest
+  // checkout's event, once they've typed a plausible address — lets a
+  // returning installment payer see their remaining balance instead of
+  // guessing. Silently does nothing on an invalid/empty email or a lookup
+  // failure; this is a convenience, not a required step.
+  const handleGuestEmailBlur = async () => {
+    const event = guestCheckoutEvent;
+    const email = guestEmail.trim();
+    if (!event || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return;
+    try {
+      const prog = await fetchGuestEventProgress(event.id, email);
+      setGuestProgress(prog);
+      if (prog.target !== null && !prog.fullyPaid) {
+        if (prog.tierLabel) {
+          const tier = (event.priceTiers || []).find((t) => t.label === prog.tierLabel);
+          if (tier) setGuestTierId(tier.id);
+        }
+        if (prog.remaining != null) setGuestAmount(prog.remaining.toFixed(2));
+      }
+    } catch {
+      // No record for this email yet, or the lookup failed — just proceed
+      // as a fresh checkout.
+    }
   };
 
   const handleGuestPay = async (e: React.FormEvent) => {
@@ -94,18 +137,32 @@ export default function Events() {
       return;
     }
     const tiers = event.priceTiers || [];
-    let tierAmount: number | undefined;
-    if (tiers.length > 0) {
+    // Committed = this email already has a successful payment that locked
+    // in a target (and, for a tiered event, a category) — see
+    // fetchGuestEventProgress. A fresh tiered checkout still needs a
+    // category picked; a flat event or an already-committed one just needs
+    // an amount.
+    const committed = !!(guestProgress && guestProgress.target !== null);
+    let chosenTierId: string | undefined;
+    if (!committed && tiers.length > 0) {
       const tier = tiers.find((t) => t.id === guestTierId);
       if (!tier) {
         setGuestError('Please choose a category.');
         return;
       }
-      tierAmount = Number(guestAmount);
-      if (!Number.isFinite(tierAmount) || tierAmount < tier.minAmount) {
-        setGuestError(`Please enter at least ${event.currency || 'GHS'} ${tier.minAmount.toFixed(2)} for ${tier.label}.`);
-        return;
-      }
+      chosenTierId = guestTierId;
+    }
+    const amountValue = Number(guestAmount);
+    if (!Number.isFinite(amountValue) || amountValue <= 0) {
+      setGuestError('Please enter a valid amount greater than zero.');
+      return;
+    }
+    // A flat ticket price (or an already-committed balance, tiered or not)
+    // can't be overpaid past what's left; a fresh tiered pick has no cap.
+    const capAmount = committed ? guestProgress!.remaining : tiers.length === 0 ? event.price ?? null : null;
+    if (capAmount != null && amountValue > capAmount + 0.01) {
+      setGuestError(`You only owe ${event.currency || 'GHS'} ${capAmount.toFixed(2)} for this event.`);
+      return;
     }
     setGuestSubmitting(true);
     try {
@@ -114,7 +171,8 @@ export default function Events() {
         fullName: guestName.trim(),
         email: guestEmail.trim(),
         phone: guestPhone.trim(),
-        ...(tiers.length > 0 ? { tierId: guestTierId, amount: tierAmount } : {}),
+        ...(chosenTierId ? { tierId: chosenTierId } : {}),
+        amount: amountValue,
       });
       const { reference, channel } = await payWithPaystack({
         publicKey: init.publicKey,
@@ -346,18 +404,28 @@ export default function Events() {
                         Registered
                       </div>
                     ) : member ? (
-                      <button
-                        onClick={() => (event.priceTiers && event.priceTiers.length > 0 ? setMemberTierEvent(event) : payForEvent(event.id))}
-                        disabled={payingId === event.id}
-                        className="w-full py-3 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-xs uppercase transition-all duration-300 shadow-[0_4px_15px_rgba(212,175,55,0.2)] hover:shadow-[0_0_25px_rgba(212,175,55,0.4)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
-                      >
-                        {payingId === event.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
-                        {event.payButtonText || 'Make Payments'} — {event.priceTiers && event.priceTiers.length > 0 ? 'From ' : ''}{event.currency || 'GHS'} {(eventDisplayAmount(event) ?? 0).toFixed(2)}
-                      </button>
+                      <div className="space-y-1.5">
+                        {progressByEventId[event.id]?.paid > 0 && (
+                          <p className="font-mono text-[9px] uppercase tracking-widest text-gray-500">
+                            {event.currency || 'GHS'} {progressByEventId[event.id].paid.toFixed(2)}
+                            {progressByEventId[event.id].target != null ? ` of ${progressByEventId[event.id].target!.toFixed(2)} paid` : ' paid'}
+                          </p>
+                        )}
+                        <button
+                          onClick={() => setMemberTierEvent(event)}
+                          disabled={payingId === event.id}
+                          className="w-full py-3 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-xs uppercase transition-all duration-300 shadow-[0_4px_15px_rgba(212,175,55,0.2)] hover:shadow-[0_0_25px_rgba(212,175,55,0.4)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
+                        >
+                          {payingId === event.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
+                          {progressByEventId[event.id]?.paid > 0
+                            ? `Pay Remaining — ${event.currency || 'GHS'} ${(progressByEventId[event.id].remaining ?? 0).toFixed(2)}`
+                            : `${event.payButtonText || 'Make Payments'} — ${event.priceTiers && event.priceTiers.length > 0 ? 'From ' : ''}${event.currency || 'GHS'} ${(eventDisplayAmount(event) ?? 0).toFixed(2)}`}
+                        </button>
+                      </div>
                     ) : (
                       <div className="space-y-1.5">
                         <button
-                          onClick={() => setGuestCheckoutEvent(event)}
+                          onClick={() => openGuestCheckout(event)}
                           className="w-full py-3 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-xs uppercase transition-all duration-300 shadow-[0_4px_15px_rgba(212,175,55,0.2)] hover:shadow-[0_0_25px_rgba(212,175,55,0.4)] cursor-pointer flex items-center justify-center gap-2"
                         >
                           <CreditCard className="w-4 h-4" />
@@ -586,81 +654,104 @@ export default function Events() {
             </h3>
             <p className="font-sans text-white text-sm font-bold mb-1 leading-snug">{guestCheckoutEvent.title}</p>
             <p className="font-mono text-[10px] uppercase tracking-widest text-gray-500 mb-5">
-              {guestCheckoutEvent.priceTiers && guestCheckoutEvent.priceTiers.length > 0
+              {guestProgress && guestProgress.target !== null
+                ? `${guestProgress.tierLabel ? `${guestProgress.tierLabel} — ` : ''}${guestCheckoutEvent.currency || 'GHS'} ${guestProgress.paid.toFixed(2)} of ${guestProgress.target.toFixed(2)} paid`
+                : guestCheckoutEvent.priceTiers && guestCheckoutEvent.priceTiers.length > 0
                 ? 'Choose your category below — no account needed'
-                : `${guestCheckoutEvent.currency || 'GHS'} ${guestCheckoutEvent.price?.toFixed(2)} — no account needed`}
+                : `${guestCheckoutEvent.currency || 'GHS'} ${guestCheckoutEvent.price?.toFixed(2)} — no account needed, pay in full or in parts`}
             </p>
 
-            <form onSubmit={handleGuestPay} className="space-y-3">
-              <div className="relative">
-                <User className="w-4 h-4 text-gray-600 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={guestName}
-                  onChange={(e) => setGuestName(e.target.value)}
-                  placeholder="Full Name"
-                  className="w-full bg-jet-black border border-gray-800 rounded pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none focus:border-luxury-gold"
-                />
+            {guestProgress?.fullyPaid ? (
+              <div className="w-full py-3 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-xs uppercase flex items-center justify-center gap-2">
+                <CheckCircle2 className="w-4 h-4" />
+                Already Paid In Full
               </div>
-              <div className="relative">
-                <Mail className="w-4 h-4 text-gray-600 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="email"
-                  value={guestEmail}
-                  onChange={(e) => setGuestEmail(e.target.value)}
-                  placeholder="Email Address"
-                  className="w-full bg-jet-black border border-gray-800 rounded pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none focus:border-luxury-gold"
-                />
-              </div>
-              <div className="relative">
-                <Phone className="w-4 h-4 text-gray-600 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="tel"
-                  value={guestPhone}
-                  onChange={(e) => setGuestPhone(e.target.value)}
-                  placeholder="Phone Number, e.g. 0244123456"
-                  className="w-full bg-jet-black border border-gray-800 rounded pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none focus:border-luxury-gold"
-                />
-              </div>
-
-              {guestCheckoutEvent.priceTiers && guestCheckoutEvent.priceTiers.length > 0 && (
-                <EventTierFields
-                  tiers={guestCheckoutEvent.priceTiers}
-                  currency={guestCheckoutEvent.currency || 'GHS'}
-                  selectedTierId={guestTierId}
-                  onSelectTier={setGuestTierId}
-                  amount={guestAmount}
-                  onAmountChange={setGuestAmount}
-                />
-              )}
-
-              {guestError && (
-                <div className="flex items-center gap-1.5 text-[10px] text-red-500 bg-red-500/10 border border-red-500/20 p-2 rounded">
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                  <span>{guestError}</span>
+            ) : (
+              <form onSubmit={handleGuestPay} className="space-y-3">
+                <div className="relative">
+                  <User className="w-4 h-4 text-gray-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={guestName}
+                    onChange={(e) => setGuestName(e.target.value)}
+                    placeholder="Full Name"
+                    className="w-full bg-jet-black border border-gray-800 rounded pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none focus:border-luxury-gold"
+                  />
                 </div>
-              )}
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-gray-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="email"
+                    value={guestEmail}
+                    onChange={(e) => { setGuestEmail(e.target.value); setGuestProgress(null); }}
+                    onBlur={handleGuestEmailBlur}
+                    placeholder="Email Address"
+                    className="w-full bg-jet-black border border-gray-800 rounded pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none focus:border-luxury-gold"
+                  />
+                </div>
+                <div className="relative">
+                  <Phone className="w-4 h-4 text-gray-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="tel"
+                    value={guestPhone}
+                    onChange={(e) => setGuestPhone(e.target.value)}
+                    placeholder="Phone Number, e.g. 0244123456"
+                    className="w-full bg-jet-black border border-gray-800 rounded pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none focus:border-luxury-gold"
+                  />
+                </div>
 
-              <button
-                type="submit"
-                disabled={guestSubmitting}
-                className="w-full py-3 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-xs uppercase transition-all duration-300 shadow-[0_4px_15px_rgba(212,175,55,0.2)] hover:shadow-[0_0_25px_rgba(212,175,55,0.4)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
-              >
-                {guestSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
-                {guestCheckoutEvent.priceTiers && guestCheckoutEvent.priceTiers.length > 0
-                  ? `Pay ${guestCheckoutEvent.currency || 'GHS'} ${guestAmount ? Number(guestAmount).toFixed(2) : ''}`.trim()
-                  : `Pay ${guestCheckoutEvent.currency || 'GHS'} ${guestCheckoutEvent.price?.toFixed(2)}`}
-              </button>
-            </form>
+                {guestCheckoutEvent.priceTiers && guestCheckoutEvent.priceTiers.length > 0 && !guestProgress?.tierLabel ? (
+                  <EventTierFields
+                    tiers={guestCheckoutEvent.priceTiers}
+                    currency={guestCheckoutEvent.currency || 'GHS'}
+                    selectedTierId={guestTierId}
+                    onSelectTier={setGuestTierId}
+                    amount={guestAmount}
+                    onAmountChange={setGuestAmount}
+                  />
+                ) : (
+                  <EventAmountField
+                    currency={guestCheckoutEvent.currency || 'GHS'}
+                    amount={guestAmount}
+                    onAmountChange={setGuestAmount}
+                    capAmount={
+                      guestProgress
+                        ? guestProgress.remaining
+                        : !guestCheckoutEvent.priceTiers || guestCheckoutEvent.priceTiers.length === 0
+                        ? guestCheckoutEvent.price ?? null
+                        : null
+                    }
+                    helperText="Pay in full now, or come back later with the same email to finish paying in installments."
+                  />
+                )}
+
+                {guestError && (
+                  <div className="flex items-center gap-1.5 text-[10px] text-red-500 bg-red-500/10 border border-red-500/20 p-2 rounded">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{guestError}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={guestSubmitting}
+                  className="w-full py-3 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-xs uppercase transition-all duration-300 shadow-[0_4px_15px_rgba(212,175,55,0.2)] hover:shadow-[0_0_25px_rgba(212,175,55,0.4)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  {guestSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
+                  {`Pay ${guestCheckoutEvent.currency || 'GHS'} ${guestAmount ? Number(guestAmount).toFixed(2) : '0.00'}`}
+                </button>
+              </form>
+            )}
           </motion.div>
         </div>
       )}
 
-      {/* Logged-in member checkout for a tiered ("minimum contribution") event */}
+      {/* Logged-in member checkout for a paid event (flat price or tiered) */}
       {memberTierEvent && (
         <EventTierCheckoutModal
           event={memberTierEvent}
           submitting={payingId === memberTierEvent.id}
+          progress={progressByEventId[memberTierEvent.id] || { paid: 0, target: null, remaining: null, tierLabel: null, fullyPaid: false }}
           onClose={() => setMemberTierEvent(null)}
           onConfirm={(tierId, amount) => {
             const ev = memberTierEvent;

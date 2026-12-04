@@ -57,7 +57,7 @@ export default function MemberPortalModal() {
     requestAccessIntent, clearRequestAccessIntent,
   } = useMemberAuth();
   const { events } = useCms();
-  const { paidEventIds, payingId, errorById, payForEvent } = useEventPayments();
+  const { paidEventIds, progressByEventId, payingId, errorById, payForEvent } = useEventPayments(events);
   const { rsvpByEventId, submittingId: rsvpSubmittingId, errorById: rsvpErrorById, rsvpForEvent } = useEventRsvp();
   const { mock: mockPayments } = usePaymentsConfig();
 
@@ -1443,14 +1443,24 @@ export default function MemberPortalModal() {
                                       Registered
                                     </div>
                                   ) : (
-                                    <button
-                                      onClick={() => (event.priceTiers && event.priceTiers.length > 0 ? setMemberTierEvent(event) : payForEvent(event.id))}
-                                      disabled={payingId === event.id}
-                                      className="w-full py-2.5 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-[10px] uppercase transition-all shadow-[0_2px_10px_rgba(212,175,55,0.2)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
-                                    >
-                                      {payingId === event.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CreditCard className="w-3.5 h-3.5" />}
-                                      {event.payButtonText || 'Make Payments'} — {event.priceTiers && event.priceTiers.length > 0 ? 'From ' : ''}{event.currency || 'GHS'} {(event.priceTiers && event.priceTiers.length > 0 ? Math.min(...event.priceTiers.map((t) => Number(t.minAmount) || 0)) : event.price || 0).toFixed(2)}
-                                    </button>
+                                    <div className="space-y-1.5">
+                                      {progressByEventId[event.id]?.paid > 0 && (
+                                        <p className="font-mono text-[9px] uppercase tracking-widest text-gray-500">
+                                          {event.currency || 'GHS'} {progressByEventId[event.id].paid.toFixed(2)}
+                                          {progressByEventId[event.id].target != null ? ` of ${progressByEventId[event.id].target!.toFixed(2)} paid` : ' paid'}
+                                        </p>
+                                      )}
+                                      <button
+                                        onClick={() => setMemberTierEvent(event)}
+                                        disabled={payingId === event.id}
+                                        className="w-full py-2.5 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-[10px] uppercase transition-all shadow-[0_2px_10px_rgba(212,175,55,0.2)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
+                                      >
+                                        {payingId === event.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CreditCard className="w-3.5 h-3.5" />}
+                                        {progressByEventId[event.id]?.paid > 0
+                                          ? `Pay Remaining — ${event.currency || 'GHS'} ${(progressByEventId[event.id].remaining ?? 0).toFixed(2)}`
+                                          : `${event.payButtonText || 'Make Payments'} — ${event.priceTiers && event.priceTiers.length > 0 ? 'From ' : ''}${event.currency || 'GHS'} ${(event.priceTiers && event.priceTiers.length > 0 ? Math.min(...event.priceTiers.map((t) => Number(t.minAmount) || 0)) : event.price || 0).toFixed(2)}`}
+                                      </button>
+                                    </div>
                                   )
                                 ) : rsvpByEventId[event.id] ? (
                                   <div className="flex items-center gap-2">
@@ -1661,11 +1671,12 @@ export default function MemberPortalModal() {
           );
         })()}
 
-        {/* Tiered ("minimum contribution") event checkout */}
+        {/* Event payment checkout (flat price or tiered, full or installment) */}
         {memberTierEvent && (
           <EventTierCheckoutModal
             event={memberTierEvent}
             submitting={payingId === memberTierEvent.id}
+            progress={progressByEventId[memberTierEvent.id] || { paid: 0, target: null, remaining: null, tierLabel: null, fullyPaid: false }}
             onClose={() => setMemberTierEvent(null)}
             onConfirm={(tierId, amount) => {
               const ev = memberTierEvent;

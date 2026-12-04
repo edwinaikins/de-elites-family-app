@@ -579,6 +579,16 @@ async function initDb() {
     // reporting; the amount itself is still just event_payments.amount.
     await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS tier_label TEXT;`);
 
+    // Migration: event payments can now be made in installments — several
+    // separate event_payments rows for the same person+event, each its own
+    // Paystack transaction, adding up over time toward one target. This
+    // column records that target (the flat price, or the minAmount of
+    // whichever tier the payer first committed to) on each row so later
+    // balance checks don't have to re-derive it from the event's current
+    // CMS config, which could have changed since. See
+    // getEventPaymentProgress/resolveEventPaymentAmount below.
+    await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS target_amount NUMERIC;`);
+
     // Migration: members now log in with a username instead of their email
     // (email is kept — it's still needed for Paystack checkout and admin
     // reconciliation). `username` is nullable here purely so this migration
@@ -1226,6 +1236,7 @@ function mapEventPaymentRow(row: any) {
     guestEmail: row.guest_email || undefined,
     guestPhone: row.guest_phone || undefined,
     tierLabel: row.tier_label || undefined,
+    targetAmount: row.target_amount != null ? Number(row.target_amount) : undefined,
     paidAt: row.paid_at || undefined,
     createdAt: row.created_at,
   };
@@ -1265,38 +1276,111 @@ async function getEventById(eventId: string) {
   return (items as any[]).find((e) => e.id === eventId) || null;
 }
 
+// How much of event's required total a member/guest has paid so far, and
+// what they're actually paying toward — needed because event payments can
+// now happen in installments (several separate rows over time instead of
+// one). `target` is the flat price for a non-tiered event; for a tiered
+// event it's null until their first SUCCESSFUL payment locks in whichever
+// category they chose (so a half-finished, abandoned, or failed attempt
+// never commits them to anything, and they can freely pick again). Once
+// locked in, `target`/`tierLabel` come from that first successful row's
+// own target_amount/tier_label rather than the event's current CMS config,
+// so a later edit to the event's tiers can't retroactively change what an
+// already-paying person owes.
+async function getEventPaymentProgress(
+  event: any,
+  identity: { memberId: string } | { guestEmail: string }
+): Promise<{ paid: number; target: number | null; tierLabel: string | null }> {
+  const db = getPool();
+  const isMember = "memberId" in identity;
+  const result = await db.query(
+    `SELECT amount, target_amount, tier_label, status FROM event_payments
+     WHERE event_id = $1 AND ${isMember ? "member_id = $2" : "member_id IS NULL AND guest_email = $2"}
+     ORDER BY created_at ASC`,
+    [event.id, isMember ? identity.memberId : identity.guestEmail]
+  );
+  const rows = result.rows;
+  const paid = rows
+    .filter((r: any) => r.status === "success")
+    .reduce((sum: number, r: any) => sum + Number(r.amount), 0);
+  const firstSuccess = rows.find((r: any) => r.status === "success");
+
+  const tiers = Array.isArray(event.priceTiers) ? event.priceTiers : [];
+  let target: number | null = null;
+  let tierLabel: string | null = null;
+  if (firstSuccess) {
+    const storedTarget = firstSuccess.target_amount != null ? Number(firstSuccess.target_amount) : null;
+    if (storedTarget != null) {
+      target = storedTarget;
+      tierLabel = firstSuccess.tier_label || null;
+    } else if (tiers.length === 0) {
+      // A successful row from before target_amount existed (or a manually
+      // logged admin payment) — a flat event's target is just its own
+      // price regardless.
+      const price = Number(event.price) || 0;
+      target = price > 0 ? price : null;
+    }
+  } else if (tiers.length === 0) {
+    // No payment yet, but a flat-price event's target is known upfront.
+    const price = Number(event.price) || 0;
+    target = price > 0 ? price : null;
+  }
+  // else: tiered event, no successful payment yet — target stays null
+  // until the payer's first payment picks a category.
+
+  return { paid, target, tierLabel };
+}
+
 // Shared by both the member and guest event-payment initialize routes
-// below. An event is priced one of two ways: a single flat `price`, or
-// `priceTiers` — a list of category/minimum pairs (e.g. "Executives" GHS
-// 1000+, "Guys" GHS 500+, "Ladies" GHS 300+) where the payer picks a tier
-// and may contribute any amount at or above its minimum. Centralizing the
-// validation here means a client can never pay less than a chosen tier's
-// minimum, or dodge tier selection on a tiered event, regardless of which
-// of the two initialize routes they hit.
+// below. Validates + resolves ONE installment payment toward an event's
+// required total (see getEventPaymentProgress above for how that total is
+// determined). A flat-price event is a fixed fee — like dues — so an
+// installment may not exceed what's actually still owed; a tiered
+// "minimum contribution" event explicitly allows paying more than the
+// minimum, so no upper bound is enforced there once a category is chosen.
 function resolveEventPaymentAmount(
   event: any,
-  input: { tierId?: unknown; amount?: unknown }
-): { amount: number; tierLabel: string | null } | { error: string } {
+  input: { tierId?: unknown; amount?: unknown },
+  progress: { paid: number; target: number | null; tierLabel: string | null }
+): { amount: number; tierLabel: string | null; targetAmount: number } | { error: string } {
+  const currency = event.currency || getDuesCurrency();
   const tiers = Array.isArray(event.priceTiers) ? event.priceTiers : [];
-  if (tiers.length > 0) {
+  const isTiered = tiers.length > 0;
+
+  let targetAmount: number;
+  let tierLabel: string | null;
+  if (progress.target !== null) {
+    // Already committed (a prior successful payment, or just the flat
+    // price) — every installment from here pays toward this same target;
+    // tierId is ignored once committed.
+    targetAmount = progress.target;
+    tierLabel = progress.tierLabel;
+  } else if (isTiered) {
     const tierId = typeof input.tierId === "string" ? input.tierId : "";
     const tier = tiers.find((t: any) => t && t.id === tierId);
     if (!tier) {
       return { error: "Please choose a contribution category." };
     }
-    const minAmount = Number(tier.minAmount) || 0;
-    const amount = Number(input.amount);
-    const currency = event.currency || getDuesCurrency();
-    if (!Number.isFinite(amount) || amount < minAmount) {
-      return { error: `Please enter at least ${currency} ${minAmount.toFixed(2)} for ${tier.label}.` };
-    }
-    return { amount, tierLabel: typeof tier.label === "string" ? tier.label : null };
-  }
-  const amount = Number(event.price) || 0;
-  if (amount <= 0) {
+    targetAmount = Number(tier.minAmount) || 0;
+    tierLabel = typeof tier.label === "string" ? tier.label : null;
+  } else {
     return { error: "This event does not require payment." };
   }
-  return { amount, tierLabel: null };
+
+  const remaining = Math.max(targetAmount - progress.paid, 0);
+  if (remaining <= 0.01) {
+    return { error: "This has already been paid in full." };
+  }
+
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return { error: "Please enter a valid amount greater than zero." };
+  }
+  if (!isTiered && amount > remaining + 0.01) {
+    return { error: `You only owe ${currency} ${remaining.toFixed(2)} for this event.` };
+  }
+
+  return { amount, tierLabel, targetAmount };
 }
 
 // --- Member login / self-service ---
@@ -3675,11 +3759,12 @@ app.post("/api/payments/event/initialize", requireMemberAuth, async (req: any, r
     }
     const event = await getEventById(eventId);
     if (!event) return res.status(404).json({ success: false, error: "Event not found." });
-    const resolved = resolveEventPaymentAmount(event, { tierId, amount: requestedAmount });
+    const progress = await getEventPaymentProgress(event, { memberId: req.memberId });
+    const resolved = resolveEventPaymentAmount(event, { tierId, amount: requestedAmount }, progress);
     if ("error" in resolved) {
       return res.status(400).json({ success: false, error: resolved.error });
     }
-    const { amount, tierLabel } = resolved;
+    const { amount, tierLabel, targetAmount } = resolved;
 
     const mock = isMockPaymentsEnabled();
     const publicKey = mock ? "mock" : getPaystackPublicKey();
@@ -3695,9 +3780,9 @@ app.post("/api/payments/event/initialize", requireMemberAuth, async (req: any, r
     const currency = event.currency || getDuesCurrency();
     const reference = `${mock ? MOCK_REFERENCE_PREFIX : ""}event-${req.memberId}-${eventId}-${Date.now()}`;
     await db.query(
-      `INSERT INTO event_payments (id, member_id, event_id, event_title, amount, currency, reference, status, tier_label)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8)`,
-      [`ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, req.memberId, eventId, event.title, amount, currency, reference, tierLabel]
+      `INSERT INTO event_payments (id, member_id, event_id, event_title, amount, currency, reference, status, tier_label, target_amount)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9)`,
+      [`ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, req.memberId, eventId, event.title, amount, currency, reference, tierLabel, targetAmount]
     );
 
     res.json({ success: true, data: { reference, amount, currency, email: member.email, publicKey, mock } });
@@ -3742,11 +3827,12 @@ app.post("/api/payments/events/guest-initialize", async (req, res) => {
 
     const event = await getEventById(eventId);
     if (!event) return res.status(404).json({ success: false, error: "Event not found." });
-    const resolved = resolveEventPaymentAmount(event, { tierId: b.tierId, amount: b.amount });
+    const progress = await getEventPaymentProgress(event, { guestEmail: email });
+    const resolved = resolveEventPaymentAmount(event, { tierId: b.tierId, amount: b.amount }, progress);
     if ("error" in resolved) {
       return res.status(400).json({ success: false, error: resolved.error });
     }
-    const { amount, tierLabel } = resolved;
+    const { amount, tierLabel, targetAmount } = resolved;
 
     const mock = isMockPaymentsEnabled();
     const publicKey = mock ? "mock" : getPaystackPublicKey();
@@ -3758,9 +3844,9 @@ app.post("/api/payments/events/guest-initialize", async (req, res) => {
     const currency = event.currency || getDuesCurrency();
     const reference = `${mock ? MOCK_REFERENCE_PREFIX : ""}guest-event-${eventId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     await db.query(
-      `INSERT INTO event_payments (id, member_id, event_id, event_title, amount, currency, reference, status, guest_name, guest_email, guest_phone, tier_label)
-       VALUES ($1,NULL,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)`,
-      [`ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, eventId, event.title, amount, currency, reference, fullName, email, phone, tierLabel]
+      `INSERT INTO event_payments (id, member_id, event_id, event_title, amount, currency, reference, status, guest_name, guest_email, guest_phone, tier_label, target_amount)
+       VALUES ($1,NULL,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11)`,
+      [`ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, eventId, event.title, amount, currency, reference, fullName, email, phone, tierLabel, targetAmount]
     );
 
     res.json({ success: true, data: { reference, amount, currency, email, publicKey, mock } });
@@ -3942,6 +4028,44 @@ app.post("/api/payments/events/guest-verify", async (req, res) => {
   } catch (error: any) {
     console.error("Failed to verify guest event payment:", error);
     res.status(500).json({ success: false, error: error.message || "Failed to verify payment." });
+  }
+});
+
+// Lets a guest who's already made one or more installment payments toward a
+// paid event look up how much they still owe, by re-entering the email they
+// paid with — there's no login/session to check this automatically (see
+// getEventPaymentProgress above). Public/unauthenticated, same as the
+// guest-initialize/guest-verify routes above; returns a result shaped
+// closely enough to that lookup for the frontend to drive its checkout
+// modal straight from it (prefill the remaining amount, lock in the
+// category, etc).
+app.post("/api/payments/events/guest-progress", async (req, res) => {
+  try {
+    const b = req.body || {};
+    const eventId = typeof b.eventId === "string" ? b.eventId : "";
+    const email = typeof b.email === "string" ? b.email.trim().toLowerCase() : "";
+    if (!eventId || !email) {
+      return res.status(400).json({ success: false, error: "eventId and email are required." });
+    }
+    const event = await getEventById(eventId);
+    if (!event) return res.status(404).json({ success: false, error: "Event not found." });
+    const progress = await getEventPaymentProgress(event, { guestEmail: email });
+    const remaining = progress.target !== null ? Math.max(progress.target - progress.paid, 0) : null;
+    const fullyPaid = remaining !== null && remaining <= 0.01;
+    res.json({
+      success: true,
+      data: {
+        paid: progress.paid,
+        target: progress.target,
+        remaining,
+        tierLabel: progress.tierLabel,
+        fullyPaid,
+        currency: event.currency || getDuesCurrency(),
+      },
+    });
+  } catch (error: any) {
+    console.error("Failed to load guest event payment progress:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to load payment progress." });
   }
 });
 

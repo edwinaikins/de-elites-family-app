@@ -2,44 +2,67 @@ import React, { useState } from 'react';
 import { motion } from 'motion/react';
 import { CreditCard, Loader2, AlertCircle, X } from 'lucide-react';
 import { EliteEvent } from '../types';
+import { EventPaymentProgress } from '../hooks/useEventPayments';
 import EventTierFields from './EventTierFields';
+import EventAmountField from './EventAmountField';
 
 interface EventTierCheckoutModalProps {
   event: EliteEvent;
   submitting: boolean;
+  // This member's payment progress on this event so far (see
+  // useEventPayments.progressByEventId) — drives whether this modal shows
+  // the full category picker (nothing paid yet, tiered event) or just an
+  // amount field toward an already-committed target (flat event, or a
+  // tiered one where an earlier installment already locked in a category).
+  progress: EventPaymentProgress;
   onClose: () => void;
-  onConfirm: (tierId: string, amount: number) => void;
+  onConfirm: (tierId: string | undefined, amount: number) => void;
 }
 
-// Category + custom-amount picker shown right before a logged-in member
-// pays for a tiered ("minimum contribution") event — see
-// EliteEvent.priceTiers. This modal only decides WHAT to charge; the
-// actual Paystack checkout + verification happens via
-// useEventPayments.payForEvent once onConfirm fires, exactly as it already
-// does for a flat-price event. Used by both the public Events section and
-// the Member Portal's own Events tab so the flow looks identical either
-// way.
-export default function EventTierCheckoutModal({ event, submitting, onClose, onConfirm }: EventTierCheckoutModalProps) {
+// Lets a logged-in member pay all or part of what an event requires — a
+// single flat price, or a tiered "minimum contribution" category — in one
+// or more installments. This modal only decides WHAT to charge; the actual
+// Paystack checkout + verification happens via useEventPayments.payForEvent
+// once onConfirm fires. Used by both the public Events section and the
+// Member Portal's own Events tab so the flow looks identical either way.
+export default function EventTierCheckoutModal({ event, submitting, progress, onClose, onConfirm }: EventTierCheckoutModalProps) {
   const tiers = event.priceTiers || [];
+  const isTiered = tiers.length > 0;
   const currency = event.currency || 'GHS';
+  const committed = progress.target !== null;
+
   const [tierId, setTierId] = useState('');
-  const [amount, setAmount] = useState('');
+  const [amount, setAmount] = useState(
+    committed && progress.remaining != null ? progress.remaining.toFixed(2) : !isTiered && event.price ? event.price.toFixed(2) : ''
+  );
   const [error, setError] = useState('');
+
+  // A flat fee (or an already-committed balance) can't be overpaid past
+  // what's left; a fresh tiered pick has no cap — "and above" is the point.
+  const capAmount = committed ? progress.remaining : !isTiered ? event.price ?? null : null;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const tier = tiers.find((t) => t.id === tierId);
-    if (!tier) {
-      setError('Please choose a category.');
-      return;
+    let chosenTierId: string | undefined;
+    if (!committed && isTiered) {
+      const tier = tiers.find((t) => t.id === tierId);
+      if (!tier) {
+        setError('Please choose a category.');
+        return;
+      }
+      chosenTierId = tierId;
     }
     const value = Number(amount);
-    if (!Number.isFinite(value) || value < tier.minAmount) {
-      setError(`Please enter at least ${currency} ${tier.minAmount.toFixed(2)} for ${tier.label}.`);
+    if (!Number.isFinite(value) || value <= 0) {
+      setError('Please enter a valid amount greater than zero.');
+      return;
+    }
+    if (capAmount != null && value > capAmount + 0.01) {
+      setError(`You only owe ${currency} ${capAmount.toFixed(2)} for this event.`);
       return;
     }
     setError('');
-    onConfirm(tierId, value);
+    onConfirm(chosenTierId, value);
   };
 
   return (
@@ -60,17 +83,38 @@ export default function EventTierCheckoutModal({ event, submitting, onClose, onC
         <h3 className="font-display text-sm font-black text-luxury-gold uppercase tracking-widest mb-1">
           {event.payButtonText || 'Make Payments'}
         </h3>
-        <p className="font-sans text-white text-sm font-bold mb-5 leading-snug">{event.title}</p>
+        <p className="font-sans text-white text-sm font-bold mb-1 leading-snug">{event.title}</p>
+        {committed && (
+          <p className="font-mono text-[10px] uppercase tracking-widest text-gray-500 mb-5">
+            {progress.tierLabel ? `${progress.tierLabel} — ` : ''}
+            {currency} {progress.paid.toFixed(2)} of {progress.target!.toFixed(2)} paid
+          </p>
+        )}
+        {!committed && <div className="mb-5" />}
 
         <form onSubmit={handleSubmit} className="space-y-3">
-          <EventTierFields
-            tiers={tiers}
-            currency={currency}
-            selectedTierId={tierId}
-            onSelectTier={setTierId}
-            amount={amount}
-            onAmountChange={setAmount}
-          />
+          {!committed && isTiered ? (
+            <EventTierFields
+              tiers={tiers}
+              currency={currency}
+              selectedTierId={tierId}
+              onSelectTier={setTierId}
+              amount={amount}
+              onAmountChange={setAmount}
+            />
+          ) : (
+            <EventAmountField
+              currency={currency}
+              amount={amount}
+              onAmountChange={setAmount}
+              capAmount={capAmount}
+              helperText={
+                committed && !isTiered
+                  ? 'Pay all or part of what\'s left — you can finish paying in installments over time.'
+                  : undefined
+              }
+            />
+          )}
 
           {error && (
             <div className="flex items-center gap-1.5 text-[10px] text-red-500 bg-red-500/10 border border-red-500/20 p-2 rounded">

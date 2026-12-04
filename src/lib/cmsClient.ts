@@ -306,3 +306,31 @@ export async function verifyGuestEventPayment(reference: string, channel?: strin
     throw new Error(result.error || 'Failed to verify payment.');
   }
 }
+
+// A guest can pay a paid event in installments just like a member — this
+// lets them check how much they've already paid and how much is left by
+// re-entering the email they paid with (there's no login/session to track
+// it automatically). `target`/`remaining` are null until their first
+// successful payment locks in a category (tiered events only); `tierLabel`
+// is set once that happens.
+export interface GuestEventProgress {
+  paid: number;
+  target: number | null;
+  remaining: number | null;
+  tierLabel: string | null;
+  fullyPaid: boolean;
+  currency: string;
+}
+
+export async function fetchGuestEventProgress(eventId: string, email: string): Promise<GuestEventProgress> {
+  const res = await fetch('/api/payments/events/guest-progress', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ eventId, email }),
+  });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok || !result.success) {
+    throw new Error(result.error || 'Failed to look up payment progress.');
+  }
+  return result.data;
+}

@@ -262,6 +262,13 @@ export interface EventPayment {
   // ("minimum contribution") event — see EliteEvent.priceTiers. Unset for
   // a flat-price or free event, which has no tiers to choose from.
   tierLabel?: string;
+  // The total required to be considered fully paid for this event — the
+  // flat price, or (for a tiered event) the minAmount of whichever tier
+  // this payer first committed to. Event payments can be made across
+  // several rows over time (installments); set on each row at the time it
+  // was created so later balance checks don't depend on the event's
+  // current CMS config. Unset on a row from before this field existed.
+  targetAmount?: number;
   paidAt?: string;
   createdAt: string;
 }
