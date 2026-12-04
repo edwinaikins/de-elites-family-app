@@ -1,4 +1,4 @@
-import { Pillar, Leader, GalleryItem, Shoutout, Member, EliteEvent, HeroConfig, CmsUser, MemberApplication, SignupRequestInput, MemberSignupRequest } from '../types';
+import { Pillar, Leader, GalleryItem, Shoutout, Member, EliteEvent, HeroConfig, CmsUser, MemberApplication, SignupRequestInput, MemberSignupRequest, PaymentInitResponse } from '../types';
 
 export interface CmsDatabase {
   pillars: Pillar[];
@@ -261,4 +261,43 @@ export async function resendApplicationNotifications(id: string): Promise<{ emai
     throw new Error(result.error || 'Failed to resend notifications');
   }
   return result;
+}
+
+// --- Guest (non-member) event ticket payments ---
+// Public, unauthenticated, same pattern as submitSignupRequest above — lets
+// a visitor who isn't a member and never logs in still pay for a paid
+// event. Mirrors the member-only initializeEventPayment/verifyPayment pair
+// in memberClient.ts exactly, just without a bearer token and with the
+// payer's own details sent along instead of read from a member account.
+
+export interface GuestEventPaymentInput {
+  eventId: string;
+  fullName: string;
+  email: string;
+  phone: string;
+}
+
+export async function initializeGuestEventPayment(input: GuestEventPaymentInput): Promise<PaymentInitResponse> {
+  const res = await fetch('/api/payments/events/guest-initialize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok || !result.success) {
+    throw new Error(result.error || 'Failed to start payment.');
+  }
+  return result.data;
+}
+
+export async function verifyGuestEventPayment(reference: string, channel?: string): Promise<void> {
+  const res = await fetch('/api/payments/events/guest-verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reference, channel }),
+  });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok || !result.success) {
+    throw new Error(result.error || 'Failed to verify payment.');
+  }
 }

@@ -2,26 +2,97 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import {
   Calendar, MapPin, Clock, Crown, Tag, CreditCard, CheckCircle2, AlertCircle, Loader2,
-  Images, ChevronLeft, ChevronRight, PlayCircle, X,
+  Images, ChevronLeft, ChevronRight, PlayCircle, X, User, Mail, Phone,
 } from 'lucide-react';
 import { useCms } from '../context/CmsContext';
+import { useMemberAuth } from '../context/MemberAuthContext';
 import { useEventPayments } from '../hooks/useEventPayments';
 import { useEventRsvp } from '../hooks/useEventRsvp';
 import { usePaymentsConfig } from '../hooks/usePaymentsConfig';
 import { EliteEvent, EventRsvpResponse } from '../types';
 import { consumeDeepLinkId } from '../lib/share';
+import { initializeGuestEventPayment, verifyGuestEventPayment } from '../lib/cmsClient';
+import { payWithPaystack } from '../lib/paystack';
 import ShareButton from './ShareButton';
 
 const RSVP_LABEL: Record<EventRsvpResponse, string> = { yes: 'Yes, Attending', no: 'Not Attending', maybe: 'Maybe' };
 
 export default function Events() {
   const { events } = useCms();
+  const { member, openPortal } = useMemberAuth();
   const { paidEventIds, payingId, errorById, payForEvent } = useEventPayments();
   const { rsvpByEventId, submittingId: rsvpSubmittingId, errorById: rsvpErrorById, rsvpForEvent } = useEventRsvp();
   const { mock: mockPayments } = usePaymentsConfig();
   const [galleryEvent, setGalleryEvent] = useState<EliteEvent | null>(null);
   const [activeMediaIndex, setActiveMediaIndex] = useState(0);
   const [rsvpPopupEvent, setRsvpPopupEvent] = useState<EliteEvent | null>(null);
+
+  // Guest (non-member) ticket checkout — lets anyone pay for a priced event
+  // without a member account. Separate, lightweight state from the
+  // member-only useEventPayments hook above: there's no login/session to
+  // track a guest's paid status across a page reload, so a successful guest
+  // payment just shows a one-time confirmation message instead of a
+  // persistent "Registered" badge.
+  const [guestCheckoutEvent, setGuestCheckoutEvent] = useState<EliteEvent | null>(null);
+  const [guestName, setGuestName] = useState('');
+  const [guestEmail, setGuestEmail] = useState('');
+  const [guestPhone, setGuestPhone] = useState('');
+  const [guestSubmitting, setGuestSubmitting] = useState(false);
+  const [guestError, setGuestError] = useState('');
+  const [guestSuccessEventId, setGuestSuccessEventId] = useState<string | null>(null);
+
+  const closeGuestCheckout = () => {
+    setGuestCheckoutEvent(null);
+    setGuestName('');
+    setGuestEmail('');
+    setGuestPhone('');
+    setGuestError('');
+  };
+
+  const handleGuestPay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const event = guestCheckoutEvent;
+    if (!event) return;
+    setGuestError('');
+    if (guestName.trim().length < 2) {
+      setGuestError('Please enter your full name.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail.trim())) {
+      setGuestError('Please enter a valid email address.');
+      return;
+    }
+    if (!guestPhone.trim()) {
+      setGuestError('Please enter your phone number.');
+      return;
+    }
+    setGuestSubmitting(true);
+    try {
+      const init = await initializeGuestEventPayment({
+        eventId: event.id,
+        fullName: guestName.trim(),
+        email: guestEmail.trim(),
+        phone: guestPhone.trim(),
+      });
+      const { reference, channel } = await payWithPaystack({
+        publicKey: init.publicKey,
+        email: init.email,
+        amount: init.amount,
+        currency: init.currency,
+        reference: init.reference,
+        metadata: { type: 'event-guest', eventId: event.id },
+        mock: init.mock,
+      });
+      await verifyGuestEventPayment(reference, channel);
+      closeGuestCheckout();
+      setGuestSuccessEventId(event.id);
+      setTimeout(() => setGuestSuccessEventId(null), 6000);
+    } catch (err: any) {
+      setGuestError(err.message || 'Payment could not be completed.');
+    } finally {
+      setGuestSubmitting(false);
+    }
+  };
 
   // A shared event link (see ShareButton below) looks like
   // ".../events/<id>" — there's no per-event detail modal to open (the
@@ -222,12 +293,17 @@ export default function Events() {
                   )}
 
                   {event.price && event.price > 0 ? (
-                    paidEventIds.has(event.id) ? (
+                    guestSuccessEventId === event.id ? (
+                      <div className="w-full py-3 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-xs uppercase flex items-center justify-center gap-2">
+                        <CheckCircle2 className="w-4 h-4" />
+                        Payment Successful
+                      </div>
+                    ) : paidEventIds.has(event.id) ? (
                       <div className="w-full py-3 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-xs uppercase flex items-center justify-center gap-2">
                         <CheckCircle2 className="w-4 h-4" />
                         Registered
                       </div>
-                    ) : (
+                    ) : member ? (
                       <button
                         onClick={() => payForEvent(event.id)}
                         disabled={payingId === event.id}
@@ -236,6 +312,23 @@ export default function Events() {
                         {payingId === event.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
                         {event.payButtonText || 'Make Payments'} — {event.currency || 'GHS'} {event.price.toFixed(2)}
                       </button>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <button
+                          onClick={() => setGuestCheckoutEvent(event)}
+                          className="w-full py-3 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-xs uppercase transition-all duration-300 shadow-[0_4px_15px_rgba(212,175,55,0.2)] hover:shadow-[0_0_25px_rgba(212,175,55,0.4)] cursor-pointer flex items-center justify-center gap-2"
+                        >
+                          <CreditCard className="w-4 h-4" />
+                          {event.payButtonText || 'Buy Ticket'} — {event.currency || 'GHS'} {event.price.toFixed(2)}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openPortal()}
+                          className="w-full text-center text-[9px] font-sans text-gray-500 hover:text-luxury-gold uppercase tracking-widest transition-colors cursor-pointer"
+                        >
+                          Already a member? Log in to pay from your account
+                        </button>
+                      </div>
                     )
                   ) : rsvpByEventId[event.id] ? (
                     <div className="flex items-center gap-2">
@@ -423,6 +516,85 @@ export default function Events() {
                 Not Attending
               </button>
             </div>
+          </motion.div>
+        </div>
+      )}
+
+      {/* Guest (non-member) ticket checkout for a paid event */}
+      {guestCheckoutEvent && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/90 backdrop-blur-md"
+          onClick={closeGuestCheckout}
+        >
+          <motion.div
+            initial={{ opacity: 0, y: 20, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-charcoal-card border border-luxury-gold/40 max-w-sm w-full rounded-lg p-6 relative shadow-[0_20px_50px_rgba(0,0,0,0.95)]"
+          >
+            <button
+              type="button"
+              onClick={closeGuestCheckout}
+              className="absolute top-3 right-3 text-gray-500 hover:text-white transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <h3 className="font-display text-sm font-black text-luxury-gold uppercase tracking-widest mb-1">
+              Buy Ticket
+            </h3>
+            <p className="font-sans text-white text-sm font-bold mb-1 leading-snug">{guestCheckoutEvent.title}</p>
+            <p className="font-mono text-[10px] uppercase tracking-widest text-gray-500 mb-5">
+              {guestCheckoutEvent.currency || 'GHS'} {guestCheckoutEvent.price?.toFixed(2)} — no account needed
+            </p>
+
+            <form onSubmit={handleGuestPay} className="space-y-3">
+              <div className="relative">
+                <User className="w-4 h-4 text-gray-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={guestName}
+                  onChange={(e) => setGuestName(e.target.value)}
+                  placeholder="Full Name"
+                  className="w-full bg-jet-black border border-gray-800 rounded pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none focus:border-luxury-gold"
+                />
+              </div>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-gray-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="email"
+                  value={guestEmail}
+                  onChange={(e) => setGuestEmail(e.target.value)}
+                  placeholder="Email Address"
+                  className="w-full bg-jet-black border border-gray-800 rounded pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none focus:border-luxury-gold"
+                />
+              </div>
+              <div className="relative">
+                <Phone className="w-4 h-4 text-gray-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="tel"
+                  value={guestPhone}
+                  onChange={(e) => setGuestPhone(e.target.value)}
+                  placeholder="Phone Number, e.g. 0244123456"
+                  className="w-full bg-jet-black border border-gray-800 rounded pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none focus:border-luxury-gold"
+                />
+              </div>
+
+              {guestError && (
+                <div className="flex items-center gap-1.5 text-[10px] text-red-500 bg-red-500/10 border border-red-500/20 p-2 rounded">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{guestError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={guestSubmitting}
+                className="w-full py-3 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-xs uppercase transition-all duration-300 shadow-[0_4px_15px_rgba(212,175,55,0.2)] hover:shadow-[0_0_25px_rgba(212,175,55,0.4)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
+              >
+                {guestSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
+                Pay {guestCheckoutEvent.currency || 'GHS'} {guestCheckoutEvent.price?.toFixed(2)}
+              </button>
+            </form>
           </motion.div>
         </div>
       )}

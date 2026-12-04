@@ -446,17 +446,24 @@ async function initDb() {
       );
     `);
 
-    // Paid event registrations.
+    // Paid event registrations. member_id is nullable: a payment is either
+    // made by a logged-in member (member_id set, guest_* columns null) or by
+    // someone off the street buying a ticket with no account at all
+    // (member_id null, guest_name/guest_email/guest_phone filled in instead
+    // — see the public POST /api/payments/events/guest-initialize route).
     await db.query(`
       CREATE TABLE IF NOT EXISTS event_payments (
         id TEXT PRIMARY KEY,
-        member_id TEXT NOT NULL REFERENCES member_accounts(id) ON DELETE CASCADE,
+        member_id TEXT REFERENCES member_accounts(id) ON DELETE CASCADE,
         event_id TEXT NOT NULL,
         event_title TEXT NOT NULL,
         amount NUMERIC NOT NULL,
         currency TEXT NOT NULL,
         reference TEXT NOT NULL UNIQUE,
         status TEXT NOT NULL DEFAULT 'pending',
+        guest_name TEXT,
+        guest_email TEXT,
+        guest_phone TEXT,
         paid_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
       );
@@ -554,6 +561,16 @@ async function initDb() {
     // IF NOT EXISTS rather than baking it into the CREATE TABLE statements.
     await db.query(`ALTER TABLE welfare_dues_payments ADD COLUMN IF NOT EXISTS channel TEXT;`);
     await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS channel TEXT;`);
+
+    // Migration: event_payments now also accepts guest (non-member) ticket
+    // purchases — see the public POST /api/payments/events/guest-initialize
+    // route below. member_id has to become nullable for that, and three new
+    // guest_* columns hold who paid when there's no member account to
+    // attach the row to.
+    await db.query(`ALTER TABLE event_payments ALTER COLUMN member_id DROP NOT NULL;`);
+    await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS guest_name TEXT;`);
+    await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS guest_email TEXT;`);
+    await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS guest_phone TEXT;`);
 
     // Migration: members now log in with a username instead of their email
     // (email is kept — it's still needed for Paystack checkout and admin
@@ -1190,7 +1207,7 @@ function mapDuesRow(row: any) {
 function mapEventPaymentRow(row: any) {
   return {
     id: row.id,
-    memberId: row.member_id,
+    memberId: row.member_id || undefined,
     eventId: row.event_id,
     eventTitle: row.event_title,
     amount: Number(row.amount),
@@ -1198,6 +1215,9 @@ function mapEventPaymentRow(row: any) {
     reference: row.reference,
     status: row.status,
     channel: row.channel || undefined,
+    guestName: row.guest_name || undefined,
+    guestEmail: row.guest_email || undefined,
+    guestPhone: row.guest_phone || undefined,
     paidAt: row.paid_at || undefined,
     createdAt: row.created_at,
   };
@@ -2362,9 +2382,10 @@ function mapAdminPaymentRow(row: any) {
   return {
     id: row.id,
     type: row.type,
-    memberId: row.member_id,
+    memberId: row.member_id || undefined,
     memberName: row.full_name,
     memberEmail: row.email,
+    isGuest: !row.member_id,
     label: row.label,
     amount: Number(row.amount),
     currency: row.currency,
@@ -2391,11 +2412,12 @@ app.get("/api/admin/payments", async (req, res) => {
       FROM welfare_dues_payments wd
       JOIN member_accounts ma ON ma.id = wd.member_id
       UNION ALL
-      SELECT ep.id, ep.member_id, ma.full_name, ma.email, 'event' AS type,
+      SELECT ep.id, ep.member_id, COALESCE(ma.full_name, ep.guest_name) AS full_name,
+             COALESCE(ma.email, ep.guest_email) AS email, 'event' AS type,
              ep.event_title AS label, ep.amount, ep.currency, ep.channel,
              ep.reference, ep.status, ep.paid_at, ep.created_at
       FROM event_payments ep
-      JOIN member_accounts ma ON ma.id = ep.member_id
+      LEFT JOIN member_accounts ma ON ma.id = ep.member_id
       UNION ALL
       SELECT xd.id, xd.member_id, ma.full_name, ma.email, 'executive-dues' AS type,
              xd.period AS label, xd.amount, xd.currency, xd.channel,
@@ -3641,6 +3663,68 @@ app.post("/api/payments/event/initialize", requireMemberAuth, async (req: any, r
   }
 });
 
+// Public (no login required) version of the route above — lets anyone, not
+// just a logged-in member, buy a ticket to a paid event. The payer's own
+// name/email/phone are collected directly in the request instead of read
+// from a member account, and the row is saved with member_id NULL plus
+// guest_name/guest_email/guest_phone set instead (see the event_payments
+// migration above). Everything downstream — Paystack initialize, the
+// client-side verify call, the webhook, and admin reporting — is already
+// generic across every event_payments row (see findPaymentByReference,
+// verifyAndRecordPayment, and the LEFT JOIN in /api/admin/payments), so
+// nothing else needs to change for a guest payment to behave exactly like a
+// member one once it's recorded.
+app.post("/api/payments/events/guest-initialize", async (req, res) => {
+  try {
+    const b = req.body || {};
+    const eventId = typeof b.eventId === "string" ? b.eventId : "";
+    const fullName = typeof b.fullName === "string" ? b.fullName.trim().replace(/\s+/g, " ") : "";
+    const email = typeof b.email === "string" ? b.email.trim().toLowerCase() : "";
+    const phoneInput = typeof b.phone === "string" ? b.phone.trim() : "";
+
+    if (!eventId) {
+      return res.status(400).json({ success: false, error: "eventId is required." });
+    }
+    if (fullName.length < 2 || fullName.length > 100) {
+      return res.status(400).json({ success: false, error: "Please enter your full name." });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ success: false, error: "Please enter a valid email address." });
+    }
+    const phone = normalizePhoneToLocal(phoneInput);
+    if (!phone) {
+      return res.status(400).json({ success: false, error: "Please enter a valid phone number, e.g. 0244123456." });
+    }
+
+    const event = await getEventById(eventId);
+    if (!event) return res.status(404).json({ success: false, error: "Event not found." });
+    const amount = Number(event.price) || 0;
+    if (amount <= 0) {
+      return res.status(400).json({ success: false, error: "This event does not require payment." });
+    }
+
+    const mock = isMockPaymentsEnabled();
+    const publicKey = mock ? "mock" : getPaystackPublicKey();
+    if (!mock && !publicKey) {
+      return res.status(503).json({ success: false, error: "Payments are not configured yet. Contact an admin." });
+    }
+
+    const db = getPool();
+    const currency = event.currency || getDuesCurrency();
+    const reference = `${mock ? MOCK_REFERENCE_PREFIX : ""}guest-event-${eventId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    await db.query(
+      `INSERT INTO event_payments (id, member_id, event_id, event_title, amount, currency, reference, status, guest_name, guest_email, guest_phone)
+       VALUES ($1,NULL,$2,$3,$4,$5,$6,'pending',$7,$8,$9)`,
+      [`ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, eventId, event.title, amount, currency, reference, fullName, email, phone]
+    );
+
+    res.json({ success: true, data: { reference, amount, currency, email, publicKey, mock } });
+  } catch (error: any) {
+    console.error("Failed to initialize guest event payment:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to start payment." });
+  }
+});
+
 // A bill is created by an admin first (see POST /api/admin/bills) and only
 // gets a Paystack reference once the member actually starts paying it — so
 // unlike the dues/event initialize routes above, this one UPDATEs an
@@ -3784,6 +3868,34 @@ app.post("/api/payments/verify", requireMemberAuth, async (req: any, res) => {
     res.json({ success: true, data: info.mapper(result.row), type: info.type });
   } catch (error: any) {
     console.error("Failed to verify payment:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to verify payment." });
+  }
+});
+
+// Public (no login) companion to /api/payments/verify above, for guest
+// ticket purchases that have no member/token to authenticate with.
+// Restricted to guest references only (always start with "guest-event-",
+// or "mock-guest-event-" in mock mode) — every other payment type still
+// only ever verifies through the authenticated endpoint above or the
+// Paystack webhook below, never through an unauthenticated route.
+app.post("/api/payments/events/guest-verify", async (req, res) => {
+  try {
+    const { reference, channel } = req.body || {};
+    if (!reference || typeof reference !== "string") {
+      return res.status(400).json({ success: false, error: "reference is required." });
+    }
+    const bareReference = reference.startsWith(MOCK_REFERENCE_PREFIX) ? reference.slice(MOCK_REFERENCE_PREFIX.length) : reference;
+    if (!bareReference.startsWith("guest-event-")) {
+      return res.status(400).json({ success: false, error: "Invalid reference for this endpoint." });
+    }
+    const result = await verifyAndRecordPayment(reference, undefined, typeof channel === "string" ? channel : undefined);
+    if (!result.success) {
+      return res.status(400).json({ success: false, error: result.error });
+    }
+    const info = PAYMENT_TABLE_INFO[result.table];
+    res.json({ success: true, data: info.mapper(result.row), type: info.type });
+  } catch (error: any) {
+    console.error("Failed to verify guest event payment:", error);
     res.status(500).json({ success: false, error: error.message || "Failed to verify payment." });
   }
 });

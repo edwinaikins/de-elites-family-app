@@ -225,7 +225,11 @@ export interface WelfareDuesPayment {
 
 export interface EventPayment {
   id: string;
-  memberId: string;
+  // Unset for a guest (non-member) ticket purchase — see guestName/
+  // guestEmail/guestPhone below, filled in instead for those rows. Made via
+  // the public POST /api/payments/events/guest-initialize route, which lets
+  // anyone pay for a paid event without a member account.
+  memberId?: string;
   eventId: string;
   eventTitle: string;
   amount: number;
@@ -233,6 +237,9 @@ export interface EventPayment {
   reference: string;
   status: PaymentStatus;
   channel?: string;
+  guestName?: string;
+  guestEmail?: string;
+  guestPhone?: string;
   paidAt?: string;
   createdAt: string;
 }
@@ -293,9 +300,17 @@ export interface DuesBalance {
 export interface AdminPaymentRecord {
   id: string;
   type: 'dues' | 'event' | 'executive-dues' | 'bill';
-  memberId: string;
+  // Unset for a guest (non-member) event ticket purchase — memberName/
+  // memberEmail are still populated for those rows (from the payer's own
+  // guest_name/guest_email), just not tied to any member_accounts row. See
+  // isGuest below.
+  memberId?: string;
   memberName: string;
   memberEmail: string;
+  // True for a guest event ticket purchase (no memberId). Only 'event'-type
+  // rows can be guest payments — dues/executive-dues/bills always require a
+  // member account.
+  isGuest?: boolean;
   // Dues period (e.g. "2026-08") for type 'dues'/'executive-dues', event
   // title for type 'event', the bill's own label for type 'bill'.
   label: string;

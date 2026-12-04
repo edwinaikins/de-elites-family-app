@@ -3823,7 +3823,14 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                                     {new Date(p.createdAt).toLocaleDateString()}
                                   </td>
                                   <td className="px-4 py-3 min-w-0">
-                                    <span className="font-sans font-bold text-white block truncate max-w-[160px]">{p.memberName}</span>
+                                    <span className="font-sans font-bold text-white truncate max-w-[160px] inline-flex items-center gap-1.5">
+                                      {p.memberName}
+                                      {p.isGuest && (
+                                        <span className="shrink-0 text-[8px] font-black uppercase tracking-widest px-1.5 py-0.5 rounded border bg-teal-950/30 text-teal-400 border-teal-900/40">
+                                          Guest
+                                        </span>
+                                      )}
+                                    </span>
                                     <span className="font-sans text-[10px] text-gray-500 block truncate max-w-[160px]">{p.memberEmail}</span>
                                   </td>
                                   <td className="px-4 py-3">
