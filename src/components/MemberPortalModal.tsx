@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   X, LogIn, LogOut, Crown, User, Wallet, Ticket, AlertCircle,
@@ -209,6 +209,19 @@ export default function MemberPortalModal() {
   const [duesPaying, setDuesPaying] = useState(false);
   const [duesError, setDuesError] = useState('');
   const [selectedPeriod, setSelectedPeriod] = useState(currentPeriod());
+
+  // Refs for the Welfare Dues / Executive Dues "pay this period" panels —
+  // each history row below has its own "Pay" button (shown for anything not
+  // yet successfully paid) that jumps the shared selectedPeriod month
+  // picker straight to that row's period and scrolls its panel into view,
+  // instead of making the member scroll up and manually re-pick the month
+  // a pending/failed entry is sitting in.
+  const duesPanelRef = useRef<HTMLDivElement>(null);
+  const execDuesPanelRef = useRef<HTMLDivElement>(null);
+  const jumpToPeriod = (period: string, ref: React.RefObject<HTMLDivElement>) => {
+    setSelectedPeriod(period);
+    ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   // How much of the selected period's dues has already been paid off, and
   // what the member is about to pay now — lets them pay less than the full
@@ -1144,7 +1157,7 @@ export default function MemberPortalModal() {
 
                 {activeTab === 'dues' && (
                   <div className="space-y-6">
-                    <div className="bg-jet-black border border-gray-900 rounded-lg p-5">
+                    <div ref={duesPanelRef} className="bg-jet-black border border-gray-900 rounded-lg p-5">
                       <div className="flex items-center justify-between flex-wrap gap-3">
                         <div>
                           <span className="font-sans text-[10px] font-black uppercase tracking-widest text-gray-500 block mb-1">
@@ -1275,9 +1288,20 @@ export default function MemberPortalModal() {
                                   {d.channel && ` · ${formatChannel(d.channel)}`}
                                 </span>
                               </div>
-                              <span className={`text-[9px] font-black uppercase tracking-widest px-2 py-1 rounded border ${statusBadgeClass(d.status)}`}>
-                                {d.status}
-                              </span>
+                              <div className="flex items-center gap-2">
+                                {d.status !== 'success' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => jumpToPeriod(d.period, duesPanelRef)}
+                                    className="text-[9px] font-sans font-black uppercase tracking-widest text-luxury-gold hover:text-white px-2 py-1 rounded border border-luxury-gold/30 hover:border-luxury-gold/60 transition-colors cursor-pointer"
+                                  >
+                                    Pay
+                                  </button>
+                                )}
+                                <span className={`text-[9px] font-black uppercase tracking-widest px-2 py-1 rounded border ${statusBadgeClass(d.status)}`}>
+                                  {d.status}
+                                </span>
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -1289,7 +1313,7 @@ export default function MemberPortalModal() {
                         as executives (executiveDuesAmount > 0). */}
                     {member.executiveDuesAmount > 0 && (
                       <>
-                        <div className="bg-jet-black border border-luxury-gold/20 rounded-lg p-5">
+                        <div ref={execDuesPanelRef} className="bg-jet-black border border-luxury-gold/20 rounded-lg p-5">
                           <div className="flex items-center justify-between flex-wrap gap-3">
                             <div>
                               <span className="font-sans text-[10px] font-black uppercase tracking-widest text-luxury-gold flex items-center gap-1.5 mb-1">
@@ -1384,9 +1408,20 @@ export default function MemberPortalModal() {
                                       {d.channel && ` · ${formatChannel(d.channel)}`}
                                     </span>
                                   </div>
-                                  <span className={`text-[9px] font-black uppercase tracking-widest px-2 py-1 rounded border ${statusBadgeClass(d.status)}`}>
-                                    {d.status}
-                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    {d.status !== 'success' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => jumpToPeriod(d.period, execDuesPanelRef)}
+                                        className="text-[9px] font-sans font-black uppercase tracking-widest text-luxury-gold hover:text-white px-2 py-1 rounded border border-luxury-gold/30 hover:border-luxury-gold/60 transition-colors cursor-pointer"
+                                      >
+                                        Pay
+                                      </button>
+                                    )}
+                                    <span className={`text-[9px] font-black uppercase tracking-widest px-2 py-1 rounded border ${statusBadgeClass(d.status)}`}>
+                                      {d.status}
+                                    </span>
+                                  </div>
                                 </div>
                               ))}
                             </div>
