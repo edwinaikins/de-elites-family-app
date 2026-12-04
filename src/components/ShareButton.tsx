@@ -14,6 +14,10 @@ interface ShareButtonProps {
   // 'full' — a labeled pill button ("Share"), for standalone placement
   // (e.g. inside the Gallery spotlight modal, or the Footer's site-wide share).
   variant?: 'icon' | 'full';
+  // Overrides the 'full' variant's button text (default "Share") — e.g. the
+  // CMS's per-event "Payment Link" button reuses this same share menu
+  // pointed at a different path, so it needs its own label.
+  label?: string;
   className?: string;
 }
 
@@ -21,7 +25,7 @@ interface ShareButtonProps {
 // native share sheet — WhatsApp, Messages, Instagram, whatever's installed.
 // Where that's not available (most desktop browsers), it opens a small
 // fallback menu instead: WhatsApp, Facebook, X, or Copy Link.
-export default function ShareButton({ title, text, path, variant = 'icon', className = '' }: ShareButtonProps) {
+export default function ShareButton({ title, text, path, variant = 'icon', label = 'Share', className = '' }: ShareButtonProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -79,7 +83,7 @@ export default function ShareButton({ title, text, path, variant = 'icon', class
           className="px-4 py-2 rounded border border-gray-800 hover:border-luxury-gold/50 text-gray-400 hover:text-luxury-gold font-sans font-black tracking-widest text-[10px] uppercase transition-colors cursor-pointer flex items-center gap-1.5"
         >
           <Share2 className="w-3.5 h-3.5" />
-          Share
+          {label}
         </button>
       )}
 

@@ -11,6 +11,7 @@ import {
 import { useCms } from '../context/CmsContext';
 import { ImageUpload } from './ImageUpload';
 import { BulkMediaUpload } from './BulkMediaUpload';
+import ShareButton from './ShareButton';
 import { Pillar, Leader, GalleryItem, EliteEvent, MediaItem, HeroConfig, CmsUser, MemberApplication, MemberAccount, WelfareDuesPayment, EventPayment, MemberBill, AdminEventRsvp, AdminPaymentRecord, ManualPaymentInput, AdminPaymentUpdate, MemberSignupRequest, Expenditure, DefaultersReport, FinancialSummaryReport, MemberStatementReport } from '../types';
 import {
   fetchMemberApplications, updateMemberApplicationStatus, deleteMemberApplication, UploadedMediaItem,
@@ -2313,6 +2314,22 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                                 Add one or more categories (e.g. "Executives", "Guys", "Ladies") each with its own minimum — the payer picks a category and can contribute any amount at or above its minimum, instead of paying the flat Ticket Price above. When one or more tiers exist here, they're used instead of the flat price for this event.
                               </p>
                             </div>
+
+                            {((event.price && event.price > 0) || (event.priceTiers && event.priceTiers.length > 0)) && (
+                              <div className="flex items-center justify-between gap-3 bg-jet-black/60 border border-gray-900 rounded p-3">
+                                <p className="text-[9px] text-gray-500 leading-relaxed">
+                                  Share this link anywhere (WhatsApp, Facebook, etc.) — opening it takes the person straight to this event's payment form instead of making them find it on the site themselves.
+                                </p>
+                                <ShareButton
+                                  title={event.title}
+                                  text={`Pay for ${event.title}`}
+                                  path={`/pay/${event.id}`}
+                                  variant="full"
+                                  label="Payment Link"
+                                  className="shrink-0"
+                                />
+                              </div>
+                            )}
 
                             {(!event.price || event.price <= 0) && (!event.priceTiers || event.priceTiers.length === 0) && (
                               <EventRsvpPanel eventId={event.id} />
