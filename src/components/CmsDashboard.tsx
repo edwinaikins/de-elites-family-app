@@ -805,7 +805,19 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
     }
   };
 
-  // Load the selected member's payment history + hydrate the edit form
+  // Load the selected member's payment history + hydrate the edit form.
+  // Deliberately NOT keyed on `memberAccounts` itself (only on which member
+  // is selected) — `memberAccounts` gets a brand-new array reference every
+  // time it's refetched (e.g. loadMemberAccounts() runs again from the
+  // Payments tab, after approving a signup request, or from the eager
+  // sidebar-counter fetch when the CMS opens), even when nothing about the
+  // selected member actually changed. Keying on the array meant any one of
+  // those unrelated refreshes re-ran this whole effect while an admin had a
+  // member open: it reset the edit form's fields back to the stored values
+  // (clobbering unsaved edits) and flipped selectedMemberHistoryLoading back
+  // to true, which visibly flashes the panel's loading state in and out —
+  // this is the CMS "flicker". Re-selecting a member (selectedItemId
+  // changes) still refreshes everything as before.
   React.useEffect(() => {
     if (activeTab !== 'memberAccounts' || !selectedItemId) return;
     const selected = memberAccounts.find((m) => m.id === selectedItemId);
@@ -831,7 +843,8 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
       })
       .catch(() => {})
       .finally(() => setSelectedMemberHistoryLoading(false));
-  }, [activeTab, selectedItemId, memberAccounts]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, selectedItemId]);
 
   if (!isOpen) return null;
 
