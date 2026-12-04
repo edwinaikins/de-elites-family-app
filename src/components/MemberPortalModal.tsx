@@ -18,8 +18,9 @@ import {
 } from '../lib/memberClient';
 import { submitSignupRequest } from '../lib/cmsClient';
 import { payWithPaystack } from '../lib/paystack';
-import { WelfareDuesPayment, EventPayment, MemberBill, DuesBalance, EventRsvpResponse } from '../types';
+import { WelfareDuesPayment, EventPayment, MemberBill, DuesBalance, EventRsvpResponse, EliteEvent } from '../types';
 import { ImageUpload } from './ImageUpload';
+import EventTierCheckoutModal from './EventTierCheckoutModal';
 
 const RSVP_LABEL: Record<EventRsvpResponse, string> = { yes: 'Yes, Attending', no: 'Not Attending', maybe: 'Maybe' };
 
@@ -62,6 +63,10 @@ export default function MemberPortalModal() {
 
   const [activeTab, setActiveTab] = useState<PortalTab>('profile');
   const [rsvpPopupEventId, setRsvpPopupEventId] = useState<string | null>(null);
+  // Tiered ("minimum contribution") event checkout — collects category +
+  // amount before handing off to the same payForEvent/Paystack flow a
+  // flat-price event uses. See EliteEvent.priceTiers.
+  const [memberTierEvent, setMemberTierEvent] = useState<EliteEvent | null>(null);
 
   // Login form state
   const [loginUsername, setLoginUsername] = useState('');
@@ -1431,7 +1436,7 @@ export default function MemberPortalModal() {
                               )}
 
                               <div className="mt-3">
-                                {event.price && event.price > 0 ? (
+                                {(event.price && event.price > 0) || (event.priceTiers && event.priceTiers.length > 0) ? (
                                   paidEventIds.has(event.id) ? (
                                     <div className="w-full py-2.5 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-[10px] uppercase flex items-center justify-center gap-2">
                                       <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1439,12 +1444,12 @@ export default function MemberPortalModal() {
                                     </div>
                                   ) : (
                                     <button
-                                      onClick={() => payForEvent(event.id)}
+                                      onClick={() => (event.priceTiers && event.priceTiers.length > 0 ? setMemberTierEvent(event) : payForEvent(event.id))}
                                       disabled={payingId === event.id}
                                       className="w-full py-2.5 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-[10px] uppercase transition-all shadow-[0_2px_10px_rgba(212,175,55,0.2)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
                                     >
                                       {payingId === event.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CreditCard className="w-3.5 h-3.5" />}
-                                      {event.payButtonText || 'Make Payments'} — {event.currency || 'GHS'} {event.price.toFixed(2)}
+                                      {event.payButtonText || 'Make Payments'} — {event.priceTiers && event.priceTiers.length > 0 ? 'From ' : ''}{event.currency || 'GHS'} {(event.priceTiers && event.priceTiers.length > 0 ? Math.min(...event.priceTiers.map((t) => Number(t.minAmount) || 0)) : event.price || 0).toFixed(2)}
                                     </button>
                                   )
                                 ) : rsvpByEventId[event.id] ? (
@@ -1655,6 +1660,20 @@ export default function MemberPortalModal() {
             </div>
           );
         })()}
+
+        {/* Tiered ("minimum contribution") event checkout */}
+        {memberTierEvent && (
+          <EventTierCheckoutModal
+            event={memberTierEvent}
+            submitting={payingId === memberTierEvent.id}
+            onClose={() => setMemberTierEvent(null)}
+            onConfirm={(tierId, amount) => {
+              const ev = memberTierEvent;
+              setMemberTierEvent(null);
+              if (ev) payForEvent(ev.id, { tierId, amount });
+            }}
+          />
+        )}
       </div>
     </AnimatePresence>
   );

@@ -30,7 +30,7 @@ export function useEventPayments() {
   }, [refreshPaidEvents]);
 
   const payForEvent = useCallback(
-    async (eventId: string) => {
+    async (eventId: string, options?: { tierId?: string; amount?: number }) => {
       if (!member || !token) {
         openPortal();
         return;
@@ -38,7 +38,7 @@ export function useEventPayments() {
       setErrorById((prev) => ({ ...prev, [eventId]: '' }));
       setPayingId(eventId);
       try {
-        const init = await initializeEventPayment(token, eventId);
+        const init = await initializeEventPayment(token, eventId, options?.tierId, options?.amount);
         const { reference, channel } = await payWithPaystack({
           publicKey: init.publicKey,
           email: init.email,

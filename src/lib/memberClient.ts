@@ -75,11 +75,20 @@ export async function fetchMyDuesBalance(token: string, period: string): Promise
   return handleJson(res);
 }
 
-export async function initializeEventPayment(token: string, eventId: string): Promise<PaymentInitResponse> {
+// tierId/amount are only needed for a tiered ("minimum contribution")
+// event — see EliteEvent.priceTiers — where the member picks a category
+// and pays any amount at or above its minimum; omit both for a flat-price
+// event, where the server charges event.price as before.
+export async function initializeEventPayment(
+  token: string,
+  eventId: string,
+  tierId?: string,
+  amount?: number
+): Promise<PaymentInitResponse> {
   const res = await fetch('/api/payments/event/initialize', {
     method: 'POST',
     headers: authHeaders(token),
-    body: JSON.stringify({ eventId }),
+    body: JSON.stringify({ eventId, tierId, amount }),
   });
   return handleJson(res);
 }

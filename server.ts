@@ -572,6 +572,13 @@ async function initDb() {
     await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS guest_email TEXT;`);
     await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS guest_phone TEXT;`);
 
+    // Migration: events can now price themselves with category-based
+    // "minimum contribution" tiers (EliteEvent.priceTiers — e.g. Executives
+    // GHS 1000+, Guys GHS 500+, Ladies GHS 300+) instead of a single flat
+    // price. tier_label records which tier the payer picked, purely for
+    // reporting; the amount itself is still just event_payments.amount.
+    await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS tier_label TEXT;`);
+
     // Migration: members now log in with a username instead of their email
     // (email is kept — it's still needed for Paystack checkout and admin
     // reconciliation). `username` is nullable here purely so this migration
@@ -1218,6 +1225,7 @@ function mapEventPaymentRow(row: any) {
     guestName: row.guest_name || undefined,
     guestEmail: row.guest_email || undefined,
     guestPhone: row.guest_phone || undefined,
+    tierLabel: row.tier_label || undefined,
     paidAt: row.paid_at || undefined,
     createdAt: row.created_at,
   };
@@ -1255,6 +1263,40 @@ async function getEventById(eventId: string) {
   const result = await db.query("SELECT items FROM cms_sections WHERE section = 'events'");
   const items = result.rows[0]?.items || DEFAULT_EVENTS;
   return (items as any[]).find((e) => e.id === eventId) || null;
+}
+
+// Shared by both the member and guest event-payment initialize routes
+// below. An event is priced one of two ways: a single flat `price`, or
+// `priceTiers` — a list of category/minimum pairs (e.g. "Executives" GHS
+// 1000+, "Guys" GHS 500+, "Ladies" GHS 300+) where the payer picks a tier
+// and may contribute any amount at or above its minimum. Centralizing the
+// validation here means a client can never pay less than a chosen tier's
+// minimum, or dodge tier selection on a tiered event, regardless of which
+// of the two initialize routes they hit.
+function resolveEventPaymentAmount(
+  event: any,
+  input: { tierId?: unknown; amount?: unknown }
+): { amount: number; tierLabel: string | null } | { error: string } {
+  const tiers = Array.isArray(event.priceTiers) ? event.priceTiers : [];
+  if (tiers.length > 0) {
+    const tierId = typeof input.tierId === "string" ? input.tierId : "";
+    const tier = tiers.find((t: any) => t && t.id === tierId);
+    if (!tier) {
+      return { error: "Please choose a contribution category." };
+    }
+    const minAmount = Number(tier.minAmount) || 0;
+    const amount = Number(input.amount);
+    const currency = event.currency || getDuesCurrency();
+    if (!Number.isFinite(amount) || amount < minAmount) {
+      return { error: `Please enter at least ${currency} ${minAmount.toFixed(2)} for ${tier.label}.` };
+    }
+    return { amount, tierLabel: typeof tier.label === "string" ? tier.label : null };
+  }
+  const amount = Number(event.price) || 0;
+  if (amount <= 0) {
+    return { error: "This event does not require payment." };
+  }
+  return { amount, tierLabel: null };
 }
 
 // --- Member login / self-service ---
@@ -2390,6 +2432,7 @@ function mapAdminPaymentRow(row: any) {
     amount: Number(row.amount),
     currency: row.currency,
     channel: row.channel || undefined,
+    tierLabel: row.tier_label || undefined,
     reference: row.reference,
     status: row.status,
     paidAt: row.paid_at || undefined,
@@ -2407,26 +2450,26 @@ app.get("/api/admin/payments", async (req, res) => {
     const db = getPool();
     const result = await db.query(`
       SELECT wd.id, wd.member_id, ma.full_name, ma.email, 'dues' AS type,
-             wd.period AS label, wd.amount, wd.currency, wd.channel,
+             wd.period AS label, wd.amount, wd.currency, wd.channel, NULL::text AS tier_label,
              wd.reference, wd.status, wd.paid_at, wd.created_at
       FROM welfare_dues_payments wd
       JOIN member_accounts ma ON ma.id = wd.member_id
       UNION ALL
       SELECT ep.id, ep.member_id, COALESCE(ma.full_name, ep.guest_name) AS full_name,
              COALESCE(ma.email, ep.guest_email) AS email, 'event' AS type,
-             ep.event_title AS label, ep.amount, ep.currency, ep.channel,
+             ep.event_title AS label, ep.amount, ep.currency, ep.channel, ep.tier_label,
              ep.reference, ep.status, ep.paid_at, ep.created_at
       FROM event_payments ep
       LEFT JOIN member_accounts ma ON ma.id = ep.member_id
       UNION ALL
       SELECT xd.id, xd.member_id, ma.full_name, ma.email, 'executive-dues' AS type,
-             xd.period AS label, xd.amount, xd.currency, xd.channel,
+             xd.period AS label, xd.amount, xd.currency, xd.channel, NULL::text AS tier_label,
              xd.reference, xd.status, xd.paid_at, xd.created_at
       FROM executive_dues_payments xd
       JOIN member_accounts ma ON ma.id = xd.member_id
       UNION ALL
       SELECT mb.id, mb.member_id, ma.full_name, ma.email, 'bill' AS type,
-             mb.label AS label, mb.amount, mb.currency, mb.channel,
+             mb.label AS label, mb.amount, mb.currency, mb.channel, NULL::text AS tier_label,
              mb.reference, mb.status, mb.paid_at, mb.created_at
       FROM member_bills mb
       JOIN member_accounts ma ON ma.id = mb.member_id
@@ -3626,16 +3669,17 @@ app.post("/api/payments/dues/initialize", requireMemberAuth, async (req: any, re
 
 app.post("/api/payments/event/initialize", requireMemberAuth, async (req: any, res) => {
   try {
-    const { eventId } = req.body || {};
+    const { eventId, tierId, amount: requestedAmount } = req.body || {};
     if (!eventId) {
       return res.status(400).json({ success: false, error: "eventId is required." });
     }
     const event = await getEventById(eventId);
     if (!event) return res.status(404).json({ success: false, error: "Event not found." });
-    const amount = Number(event.price) || 0;
-    if (amount <= 0) {
-      return res.status(400).json({ success: false, error: "This event does not require payment." });
+    const resolved = resolveEventPaymentAmount(event, { tierId, amount: requestedAmount });
+    if ("error" in resolved) {
+      return res.status(400).json({ success: false, error: resolved.error });
     }
+    const { amount, tierLabel } = resolved;
 
     const mock = isMockPaymentsEnabled();
     const publicKey = mock ? "mock" : getPaystackPublicKey();
@@ -3651,9 +3695,9 @@ app.post("/api/payments/event/initialize", requireMemberAuth, async (req: any, r
     const currency = event.currency || getDuesCurrency();
     const reference = `${mock ? MOCK_REFERENCE_PREFIX : ""}event-${req.memberId}-${eventId}-${Date.now()}`;
     await db.query(
-      `INSERT INTO event_payments (id, member_id, event_id, event_title, amount, currency, reference, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending')`,
-      [`ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, req.memberId, eventId, event.title, amount, currency, reference]
+      `INSERT INTO event_payments (id, member_id, event_id, event_title, amount, currency, reference, status, tier_label)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8)`,
+      [`ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, req.memberId, eventId, event.title, amount, currency, reference, tierLabel]
     );
 
     res.json({ success: true, data: { reference, amount, currency, email: member.email, publicKey, mock } });
@@ -3698,10 +3742,11 @@ app.post("/api/payments/events/guest-initialize", async (req, res) => {
 
     const event = await getEventById(eventId);
     if (!event) return res.status(404).json({ success: false, error: "Event not found." });
-    const amount = Number(event.price) || 0;
-    if (amount <= 0) {
-      return res.status(400).json({ success: false, error: "This event does not require payment." });
+    const resolved = resolveEventPaymentAmount(event, { tierId: b.tierId, amount: b.amount });
+    if ("error" in resolved) {
+      return res.status(400).json({ success: false, error: resolved.error });
     }
+    const { amount, tierLabel } = resolved;
 
     const mock = isMockPaymentsEnabled();
     const publicKey = mock ? "mock" : getPaystackPublicKey();
@@ -3713,9 +3758,9 @@ app.post("/api/payments/events/guest-initialize", async (req, res) => {
     const currency = event.currency || getDuesCurrency();
     const reference = `${mock ? MOCK_REFERENCE_PREFIX : ""}guest-event-${eventId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     await db.query(
-      `INSERT INTO event_payments (id, member_id, event_id, event_title, amount, currency, reference, status, guest_name, guest_email, guest_phone)
-       VALUES ($1,NULL,$2,$3,$4,$5,$6,'pending',$7,$8,$9)`,
-      [`ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, eventId, event.title, amount, currency, reference, fullName, email, phone]
+      `INSERT INTO event_payments (id, member_id, event_id, event_title, amount, currency, reference, status, guest_name, guest_email, guest_phone, tier_label)
+       VALUES ($1,NULL,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)`,
+      [`ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, eventId, event.title, amount, currency, reference, fullName, email, phone, tierLabel]
     );
 
     res.json({ success: true, data: { reference, amount, currency, email, publicKey, mock } });

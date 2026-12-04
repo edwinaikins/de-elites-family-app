@@ -14,8 +14,26 @@ import { consumeDeepLinkId } from '../lib/share';
 import { initializeGuestEventPayment, verifyGuestEventPayment } from '../lib/cmsClient';
 import { payWithPaystack } from '../lib/paystack';
 import ShareButton from './ShareButton';
+import EventTierFields from './EventTierFields';
+import EventTierCheckoutModal from './EventTierCheckoutModal';
 
 const RSVP_LABEL: Record<EventRsvpResponse, string> = { yes: 'Yes, Attending', no: 'Not Attending', maybe: 'Maybe' };
+
+// An event requires payment either via a single flat `price`, or via
+// `priceTiers` — category-based minimum-contribution pricing (see
+// EliteEvent.priceTiers). Either way it's a "paid" event, not a free/RSVP
+// one.
+const eventIsPaid = (event: EliteEvent) => (event.price && event.price > 0) || !!(event.priceTiers && event.priceTiers.length > 0);
+
+// For a tiered event's button label / guest-form subtitle, show the lowest
+// tier's minimum as a "From <currency> <amount>" figure — there's no single
+// fixed price to display otherwise.
+const eventDisplayAmount = (event: EliteEvent): number | null => {
+  if (event.priceTiers && event.priceTiers.length > 0) {
+    return Math.min(...event.priceTiers.map((t) => Number(t.minAmount) || 0));
+  }
+  return event.price && event.price > 0 ? event.price : null;
+};
 
 export default function Events() {
   const { events } = useCms();
@@ -37,15 +55,24 @@ export default function Events() {
   const [guestName, setGuestName] = useState('');
   const [guestEmail, setGuestEmail] = useState('');
   const [guestPhone, setGuestPhone] = useState('');
+  const [guestTierId, setGuestTierId] = useState('');
+  const [guestAmount, setGuestAmount] = useState('');
   const [guestSubmitting, setGuestSubmitting] = useState(false);
   const [guestError, setGuestError] = useState('');
   const [guestSuccessEventId, setGuestSuccessEventId] = useState<string | null>(null);
+
+  // Logged-in member checkout for a tiered ("minimum contribution") event —
+  // collects category + amount via EventTierCheckoutModal, then hands off
+  // to the same payForEvent/Paystack flow a flat-price event uses.
+  const [memberTierEvent, setMemberTierEvent] = useState<EliteEvent | null>(null);
 
   const closeGuestCheckout = () => {
     setGuestCheckoutEvent(null);
     setGuestName('');
     setGuestEmail('');
     setGuestPhone('');
+    setGuestTierId('');
+    setGuestAmount('');
     setGuestError('');
   };
 
@@ -66,6 +93,20 @@ export default function Events() {
       setGuestError('Please enter your phone number.');
       return;
     }
+    const tiers = event.priceTiers || [];
+    let tierAmount: number | undefined;
+    if (tiers.length > 0) {
+      const tier = tiers.find((t) => t.id === guestTierId);
+      if (!tier) {
+        setGuestError('Please choose a category.');
+        return;
+      }
+      tierAmount = Number(guestAmount);
+      if (!Number.isFinite(tierAmount) || tierAmount < tier.minAmount) {
+        setGuestError(`Please enter at least ${event.currency || 'GHS'} ${tier.minAmount.toFixed(2)} for ${tier.label}.`);
+        return;
+      }
+    }
     setGuestSubmitting(true);
     try {
       const init = await initializeGuestEventPayment({
@@ -73,6 +114,7 @@ export default function Events() {
         fullName: guestName.trim(),
         email: guestEmail.trim(),
         phone: guestPhone.trim(),
+        ...(tiers.length > 0 ? { tierId: guestTierId, amount: tierAmount } : {}),
       });
       const { reference, channel } = await payWithPaystack({
         publicKey: init.publicKey,
@@ -292,7 +334,7 @@ export default function Events() {
                     </div>
                   )}
 
-                  {event.price && event.price > 0 ? (
+                  {eventIsPaid(event) ? (
                     guestSuccessEventId === event.id ? (
                       <div className="w-full py-3 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-xs uppercase flex items-center justify-center gap-2">
                         <CheckCircle2 className="w-4 h-4" />
@@ -305,12 +347,12 @@ export default function Events() {
                       </div>
                     ) : member ? (
                       <button
-                        onClick={() => payForEvent(event.id)}
+                        onClick={() => (event.priceTiers && event.priceTiers.length > 0 ? setMemberTierEvent(event) : payForEvent(event.id))}
                         disabled={payingId === event.id}
                         className="w-full py-3 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-xs uppercase transition-all duration-300 shadow-[0_4px_15px_rgba(212,175,55,0.2)] hover:shadow-[0_0_25px_rgba(212,175,55,0.4)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
                       >
                         {payingId === event.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
-                        {event.payButtonText || 'Make Payments'} — {event.currency || 'GHS'} {event.price.toFixed(2)}
+                        {event.payButtonText || 'Make Payments'} — {event.priceTiers && event.priceTiers.length > 0 ? 'From ' : ''}{event.currency || 'GHS'} {(eventDisplayAmount(event) ?? 0).toFixed(2)}
                       </button>
                     ) : (
                       <div className="space-y-1.5">
@@ -319,7 +361,7 @@ export default function Events() {
                           className="w-full py-3 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-xs uppercase transition-all duration-300 shadow-[0_4px_15px_rgba(212,175,55,0.2)] hover:shadow-[0_0_25px_rgba(212,175,55,0.4)] cursor-pointer flex items-center justify-center gap-2"
                         >
                           <CreditCard className="w-4 h-4" />
-                          {event.payButtonText || 'Buy Ticket'} — {event.currency || 'GHS'} {event.price.toFixed(2)}
+                          {event.payButtonText || 'Buy Ticket'} — {event.priceTiers && event.priceTiers.length > 0 ? 'From ' : ''}{event.currency || 'GHS'} {(eventDisplayAmount(event) ?? 0).toFixed(2)}
                         </button>
                         <button
                           type="button"
@@ -544,7 +586,9 @@ export default function Events() {
             </h3>
             <p className="font-sans text-white text-sm font-bold mb-1 leading-snug">{guestCheckoutEvent.title}</p>
             <p className="font-mono text-[10px] uppercase tracking-widest text-gray-500 mb-5">
-              {guestCheckoutEvent.currency || 'GHS'} {guestCheckoutEvent.price?.toFixed(2)} — no account needed
+              {guestCheckoutEvent.priceTiers && guestCheckoutEvent.priceTiers.length > 0
+                ? 'Choose your category below — no account needed'
+                : `${guestCheckoutEvent.currency || 'GHS'} ${guestCheckoutEvent.price?.toFixed(2)} — no account needed`}
             </p>
 
             <form onSubmit={handleGuestPay} className="space-y-3">
@@ -579,6 +623,17 @@ export default function Events() {
                 />
               </div>
 
+              {guestCheckoutEvent.priceTiers && guestCheckoutEvent.priceTiers.length > 0 && (
+                <EventTierFields
+                  tiers={guestCheckoutEvent.priceTiers}
+                  currency={guestCheckoutEvent.currency || 'GHS'}
+                  selectedTierId={guestTierId}
+                  onSelectTier={setGuestTierId}
+                  amount={guestAmount}
+                  onAmountChange={setGuestAmount}
+                />
+              )}
+
               {guestError && (
                 <div className="flex items-center gap-1.5 text-[10px] text-red-500 bg-red-500/10 border border-red-500/20 p-2 rounded">
                   <AlertCircle className="w-3.5 h-3.5 shrink-0" />
@@ -592,11 +647,27 @@ export default function Events() {
                 className="w-full py-3 rounded bg-gradient-to-r from-luxury-gold to-luxury-gold-dark text-black font-sans font-black tracking-widest text-xs uppercase transition-all duration-300 shadow-[0_4px_15px_rgba(212,175,55,0.2)] hover:shadow-[0_0_25px_rgba(212,175,55,0.4)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 {guestSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
-                Pay {guestCheckoutEvent.currency || 'GHS'} {guestCheckoutEvent.price?.toFixed(2)}
+                {guestCheckoutEvent.priceTiers && guestCheckoutEvent.priceTiers.length > 0
+                  ? `Pay ${guestCheckoutEvent.currency || 'GHS'} ${guestAmount ? Number(guestAmount).toFixed(2) : ''}`.trim()
+                  : `Pay ${guestCheckoutEvent.currency || 'GHS'} ${guestCheckoutEvent.price?.toFixed(2)}`}
               </button>
             </form>
           </motion.div>
         </div>
+      )}
+
+      {/* Logged-in member checkout for a tiered ("minimum contribution") event */}
+      {memberTierEvent && (
+        <EventTierCheckoutModal
+          event={memberTierEvent}
+          submitting={payingId === memberTierEvent.id}
+          onClose={() => setMemberTierEvent(null)}
+          onConfirm={(tierId, amount) => {
+            const ev = memberTierEvent;
+            setMemberTierEvent(null);
+            if (ev) payForEvent(ev.id, { tierId, amount });
+          }}
+        />
       )}
     </section>
   );

@@ -275,6 +275,11 @@ export interface GuestEventPaymentInput {
   fullName: string;
   email: string;
   phone: string;
+  // Only needed for a tiered ("minimum contribution") event — see
+  // EliteEvent.priceTiers — where the guest picks a category and pays any
+  // amount at or above its minimum; omit both for a flat-price event.
+  tierId?: string;
+  amount?: number;
 }
 
 export async function initializeGuestEventPayment(input: GuestEventPaymentInput): Promise<PaymentInitResponse> {

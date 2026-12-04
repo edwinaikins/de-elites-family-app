@@ -78,6 +78,17 @@ export interface MediaItem {
   isVideo?: boolean;
 }
 
+// One category/contribution tier for a tiered "minimum contribution" event
+// (see EliteEvent.priceTiers below) — e.g. "Executives" with a GHS 1000
+// minimum, "Guys" with GHS 500, "Ladies" with GHS 300. The payer picks a
+// tier and may pay any amount at or above its minAmount, rather than a
+// single fixed ticket price.
+export interface PriceTier {
+  id: string;
+  label: string;
+  minAmount: number;
+}
+
 export interface EliteEvent {
   id: string;
   title: string;
@@ -107,6 +118,13 @@ export interface EliteEvent {
   // <price>" either way. Only relevant when price > 0; has no effect on
   // free events (see buttonText/buttonLink for those).
   payButtonText?: string;
+  // Category-based "minimum contribution" pricing — an alternative to a
+  // single flat `price` above. When this has one or more entries, the
+  // payer picks a tier and types in any amount at or above its minAmount
+  // instead of paying a fixed price; `price` is then ignored for computing
+  // the charge (payButtonText/currency still apply to the button label).
+  // Leave empty/unset for a flat-price or free event.
+  priceTiers?: PriceTier[];
   // This event's own photo/video collection (see MediaItem above).
   media?: MediaItem[];
 }
@@ -240,6 +258,10 @@ export interface EventPayment {
   guestName?: string;
   guestEmail?: string;
   guestPhone?: string;
+  // Which category/tier the payer selected and paid under, for a tiered
+  // ("minimum contribution") event — see EliteEvent.priceTiers. Unset for
+  // a flat-price or free event, which has no tiers to choose from.
+  tierLabel?: string;
   paidAt?: string;
   createdAt: string;
 }
@@ -317,6 +339,10 @@ export interface AdminPaymentRecord {
   amount: number;
   currency: string;
   channel?: string;
+  // Which category/tier the payer selected, for a tiered-pricing event
+  // payment — see EventPayment.tierLabel. Unset for every non-event type
+  // and for a flat-price/free event payment.
+  tierLabel?: string;
   reference: string;
   status: PaymentStatus;
   paidAt?: string;
