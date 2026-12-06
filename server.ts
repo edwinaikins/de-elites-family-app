@@ -589,6 +589,22 @@ async function initDb() {
     // getEventPaymentProgress/resolveEventPaymentAmount below.
     await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS target_amount NUMERIC;`);
 
+    // Migration: QR ticket check-in (EliteEvent.checkInEnabled/doorStaffKey).
+    // ticket_token is a random opaque id, issued once (lazily, on first
+    // request) to whichever row is the fully-paid "commitment" row for a
+    // given event+payer — it's what gets encoded into their QR ticket, and
+    // what door staff's scan looks this row up by. The unique index is a
+    // belt-and-braces guard against a token ever being handed to two
+    // different rows; NULL tokens (everyone who hasn't pulled up a ticket
+    // yet) are explicitly excluded so they don't collide with each other.
+    // checked_in_at is set the first time a scan is confirmed at the door,
+    // and left alone on every scan after that (see POST /api/checkin/confirm)
+    // so re-scanning a shared/duplicated ticket shows the original time
+    // instead of silently updating it.
+    await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS ticket_token TEXT;`);
+    await db.query(`ALTER TABLE event_payments ADD COLUMN IF NOT EXISTS checked_in_at TIMESTAMPTZ;`);
+    await db.query(`CREATE UNIQUE INDEX IF NOT EXISTS event_payments_ticket_token_idx ON event_payments(ticket_token) WHERE ticket_token IS NOT NULL;`);
+
     // Migration: members now log in with a username instead of their email
     // (email is kept — it's still needed for Paystack checkout and admin
     // reconciliation). `username` is nullable here purely so this migration
@@ -1237,6 +1253,8 @@ function mapEventPaymentRow(row: any) {
     guestPhone: row.guest_phone || undefined,
     tierLabel: row.tier_label || undefined,
     targetAmount: row.target_amount != null ? Number(row.target_amount) : undefined,
+    ticketToken: row.ticket_token || undefined,
+    checkedInAt: row.checked_in_at || undefined,
     paidAt: row.paid_at || undefined,
     createdAt: row.created_at,
   };
@@ -1290,11 +1308,11 @@ async function getEventById(eventId: string) {
 async function getEventPaymentProgress(
   event: any,
   identity: { memberId: string } | { guestEmail: string }
-): Promise<{ paid: number; target: number | null; tierLabel: string | null }> {
+): Promise<{ paid: number; target: number | null; tierLabel: string | null; commitmentRowId: string | null; guestName: string | null }> {
   const db = getPool();
   const isMember = "memberId" in identity;
   const result = await db.query(
-    `SELECT amount, target_amount, tier_label, status FROM event_payments
+    `SELECT id, amount, target_amount, tier_label, status, guest_name FROM event_payments
      WHERE event_id = $1 AND ${isMember ? "member_id = $2" : "member_id IS NULL AND guest_email = $2"}
      ORDER BY created_at ASC`,
     [event.id, isMember ? identity.memberId : identity.guestEmail]
@@ -1328,7 +1346,31 @@ async function getEventPaymentProgress(
   // else: tiered event, no successful payment yet — target stays null
   // until the payer's first payment picks a category.
 
-  return { paid, target, tierLabel };
+  // The "commitment" row (see the big comment above) is also the one row a
+  // QR ticket gets issued against — see ensureTicketToken below.
+  return { paid, target, tierLabel, commitmentRowId: firstSuccess ? firstSuccess.id : null, guestName: firstSuccess?.guest_name || null };
+}
+
+// Assigns this payer's commitment row a random opaque ticket token the
+// first time it's asked for (idempotent — returns the existing one on any
+// later call instead of generating a new one, so a member or guest's QR
+// code doesn't change out from under them between visits).
+async function ensureTicketToken(commitmentRowId: string): Promise<string> {
+  const db = getPool();
+  const existing = await db.query("SELECT ticket_token FROM event_payments WHERE id = $1", [commitmentRowId]);
+  const current = existing.rows[0]?.ticket_token;
+  if (current) return current;
+  const token = crypto.randomBytes(16).toString("hex");
+  await db.query("UPDATE event_payments SET ticket_token = $1 WHERE id = $2", [token, commitmentRowId]);
+  return token;
+}
+
+// Shared by the check-in endpoints below: an event must both have QR
+// check-in turned on AND have its current doorStaffKey match the one the
+// scanner page was given — anyone who regenerates the key immediately
+// invalidates every previously shared door-staff link.
+function checkInKeyIsValid(event: any, doorKey: unknown): boolean {
+  return !!event.checkInEnabled && typeof doorKey === "string" && !!event.doorStaffKey && doorKey === event.doorStaffKey;
 }
 
 // Shared by both the member and guest event-payment initialize routes
@@ -4052,6 +4094,12 @@ app.post("/api/payments/events/guest-progress", async (req, res) => {
     const progress = await getEventPaymentProgress(event, { guestEmail: email });
     const remaining = progress.target !== null ? Math.max(progress.target - progress.paid, 0) : null;
     const fullyPaid = remaining !== null && remaining <= 0.01;
+    // Once fully paid, hand back this guest's QR ticket token too (issuing
+    // one now if they don't have one yet) so the checkout modal can show it
+    // straight away instead of needing a separate request.
+    const ticketToken = fullyPaid && event.checkInEnabled && progress.commitmentRowId
+      ? await ensureTicketToken(progress.commitmentRowId)
+      : undefined;
     res.json({
       success: true,
       data: {
@@ -4061,11 +4109,164 @@ app.post("/api/payments/events/guest-progress", async (req, res) => {
         tierLabel: progress.tierLabel,
         fullyPaid,
         currency: event.currency || getDuesCurrency(),
+        name: progress.guestName || undefined,
+        eventTitle: event.title,
+        ticketToken,
       },
     });
   } catch (error: any) {
     console.error("Failed to load guest event payment progress:", error);
     res.status(500).json({ success: false, error: error.message || "Failed to load payment progress." });
+  }
+});
+
+// Mirror of the guest route above for a logged-in member — returns (and
+// lazily issues) their QR ticket once they're fully paid for this event.
+// Separate from guest-progress since a member's identity/auth comes from
+// their JWT rather than a re-typed email.
+app.get("/api/payments/events/:eventId/ticket", requireMemberAuth, async (req: any, res) => {
+  try {
+    const { eventId } = req.params;
+    const event = await getEventById(eventId);
+    if (!event) return res.status(404).json({ success: false, error: "Event not found." });
+    if (!event.checkInEnabled) {
+      return res.status(400).json({ success: false, error: "This event doesn't use QR check-in." });
+    }
+    const progress = await getEventPaymentProgress(event, { memberId: req.memberId });
+    const remaining = progress.target !== null ? Math.max(progress.target - progress.paid, 0) : null;
+    const fullyPaid = remaining !== null && remaining <= 0.01;
+    if (!fullyPaid || !progress.commitmentRowId) {
+      return res.status(400).json({ success: false, error: "You need to finish paying for this event before your ticket is ready." });
+    }
+    const db = getPool();
+    const memberRes = await db.query("SELECT full_name FROM member_accounts WHERE id = $1", [req.memberId]);
+    const token = await ensureTicketToken(progress.commitmentRowId);
+    res.json({
+      success: true,
+      data: {
+        token,
+        name: memberRes.rows[0]?.full_name || "Member",
+        eventTitle: event.title,
+        tierLabel: progress.tierLabel,
+        paid: progress.paid,
+        target: progress.target,
+      },
+    });
+  } catch (error: any) {
+    console.error("Failed to load member event ticket:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to load your ticket." });
+  }
+});
+
+// --- QR check-in (door staff) ---------------------------------------------
+// Three small public endpoints behind a per-event shared secret
+// (doorStaffKey) instead of a full CMS login — see EliteEvent.doorStaffKey
+// and checkInKeyIsValid above. Door staff open
+// "/checkin/<eventId>/<doorStaffKey>" (a link the admin copies from the
+// event's editor), which calls these directly; nothing here depends on the
+// CMS's own (client-side-only) admin login.
+
+// Confirms a door-staff link is still valid and names the event, so the
+// scanner page can show "Checking in for <event>" or reject a bad/revoked
+// link before anyone starts scanning.
+app.get("/api/checkin/event-info", async (req, res) => {
+  try {
+    const eventId = typeof req.query.eventId === "string" ? req.query.eventId : "";
+    const doorKey = typeof req.query.doorKey === "string" ? req.query.doorKey : "";
+    const event = eventId ? await getEventById(eventId) : null;
+    if (!event || !checkInKeyIsValid(event, doorKey)) {
+      return res.status(403).json({ success: false, error: "This check-in link is invalid or has been revoked." });
+    }
+    res.json({ success: true, data: { eventTitle: event.title } });
+  } catch (error: any) {
+    console.error("Failed to load check-in event info:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to load event info." });
+  }
+});
+
+// Looks up a scanned ticket token WITHOUT marking it checked in yet — the
+// scanner shows the result (name, category, already-checked-in-or-not) and
+// lets staff confirm with a separate tap (POST .../confirm below), so a
+// stray/duplicate scan can't silently re-trigger anything.
+app.post("/api/checkin/verify", async (req, res) => {
+  try {
+    const b = req.body || {};
+    const eventId = typeof b.eventId === "string" ? b.eventId : "";
+    const doorKey = b.doorKey;
+    const token = typeof b.token === "string" ? b.token : "";
+    const event = eventId ? await getEventById(eventId) : null;
+    if (!event || !checkInKeyIsValid(event, doorKey)) {
+      return res.status(403).json({ success: false, error: "This check-in link is invalid or has been revoked." });
+    }
+    if (!token) return res.status(400).json({ success: false, error: "No ticket token given." });
+
+    const db = getPool();
+    const rowRes = await db.query(
+      `SELECT id, member_id, guest_name, guest_email, tier_label, target_amount, checked_in_at
+       FROM event_payments WHERE event_id = $1 AND ticket_token = $2`,
+      [eventId, token]
+    );
+    const row = rowRes.rows[0];
+    if (!row) return res.json({ success: true, data: { valid: false } });
+
+    // Re-derive current paid/target against this exact payer, in case
+    // anything about their payment has changed since the ticket was issued
+    // — this is the same computation a live page would show them.
+    const progress = row.member_id
+      ? await getEventPaymentProgress(event, { memberId: row.member_id })
+      : await getEventPaymentProgress(event, { guestEmail: row.guest_email });
+    let name = row.guest_name;
+    if (row.member_id) {
+      const memberRes = await db.query("SELECT full_name FROM member_accounts WHERE id = $1", [row.member_id]);
+      name = memberRes.rows[0]?.full_name || "Member";
+    }
+    res.json({
+      success: true,
+      data: {
+        valid: true,
+        name,
+        tierLabel: row.tier_label || null,
+        paid: progress.paid,
+        target: progress.target,
+        alreadyCheckedIn: !!row.checked_in_at,
+        checkedInAt: row.checked_in_at || null,
+      },
+    });
+  } catch (error: any) {
+    console.error("Failed to verify check-in ticket:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to verify ticket." });
+  }
+});
+
+// Marks a ticket checked in — idempotent (COALESCE keeps the FIRST
+// check-in time rather than overwriting it), so tapping Confirm again on an
+// already-checked-in ticket is harmless and still reports the original time
+// back, making a duplicated/shared QR code obvious to staff.
+app.post("/api/checkin/confirm", async (req, res) => {
+  try {
+    const b = req.body || {};
+    const eventId = typeof b.eventId === "string" ? b.eventId : "";
+    const doorKey = b.doorKey;
+    const token = typeof b.token === "string" ? b.token : "";
+    const event = eventId ? await getEventById(eventId) : null;
+    if (!event || !checkInKeyIsValid(event, doorKey)) {
+      return res.status(403).json({ success: false, error: "This check-in link is invalid or has been revoked." });
+    }
+    if (!token) return res.status(400).json({ success: false, error: "No ticket token given." });
+
+    const db = getPool();
+    const result = await db.query(
+      `UPDATE event_payments SET checked_in_at = COALESCE(checked_in_at, now())
+       WHERE event_id = $1 AND ticket_token = $2 RETURNING checked_in_at`,
+      [eventId, token]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, error: "Ticket not found." });
+    }
+    res.json({ success: true, data: { checkedInAt: result.rows[0].checked_in_at } });
+  } catch (error: any) {
+    console.error("Failed to confirm check-in:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to confirm check-in." });
   }
 });
 

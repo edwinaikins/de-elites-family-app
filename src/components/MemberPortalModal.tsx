@@ -13,7 +13,7 @@ import { usePaymentsConfig } from '../hooks/usePaymentsConfig';
 import {
   fetchMyDuesHistory, fetchMyEventPayments, fetchMyDuesBalance, initializeDuesPayment,
   fetchMyExecutiveDuesHistory, fetchMyExecutiveDuesBalance, initializeExecutiveDuesPayment,
-  fetchMyBills, initializeBillPayment,
+  fetchMyBills, initializeBillPayment, fetchEventTicket,
   verifyPayment, changeMyPassword, requestMemberPasswordReset,
 } from '../lib/memberClient';
 import { submitSignupRequest } from '../lib/cmsClient';
@@ -21,6 +21,7 @@ import { payWithPaystack } from '../lib/paystack';
 import { WelfareDuesPayment, EventPayment, MemberBill, DuesBalance, EventRsvpResponse, EliteEvent } from '../types';
 import { ImageUpload } from './ImageUpload';
 import EventTierCheckoutModal from './EventTierCheckoutModal';
+import EventTicketModal, { TicketData } from './EventTicketModal';
 
 const RSVP_LABEL: Record<EventRsvpResponse, string> = { yes: 'Yes, Attending', no: 'Not Attending', maybe: 'Maybe' };
 
@@ -67,6 +68,32 @@ export default function MemberPortalModal() {
   // amount before handing off to the same payForEvent/Paystack flow a
   // flat-price event uses. See EliteEvent.priceTiers.
   const [memberTierEvent, setMemberTierEvent] = useState<EliteEvent | null>(null);
+
+  // QR check-in ticket (see EliteEvent.checkInEnabled) for a fully-paid event.
+  const [viewingTicket, setViewingTicket] = useState<TicketData | null>(null);
+  const [ticketLoadingId, setTicketLoadingId] = useState<string | null>(null);
+  const [ticketErrorById, setTicketErrorById] = useState<Record<string, string>>({});
+  const handleViewMemberTicket = async (event: EliteEvent) => {
+    if (!token) return;
+    setTicketLoadingId(event.id);
+    setTicketErrorById((prev) => ({ ...prev, [event.id]: '' }));
+    try {
+      const ticket = await fetchEventTicket(token, event.id);
+      setViewingTicket({
+        token: ticket.token,
+        name: ticket.name,
+        eventTitle: ticket.eventTitle,
+        tierLabel: ticket.tierLabel,
+        paid: ticket.paid,
+        target: ticket.target,
+        currency: event.currency,
+      });
+    } catch (err: any) {
+      setTicketErrorById((prev) => ({ ...prev, [event.id]: err.message || 'Failed to load your ticket.' }));
+    } finally {
+      setTicketLoadingId(null);
+    }
+  };
 
   // Login form state
   const [loginUsername, setLoginUsername] = useState('');
@@ -1482,9 +1509,24 @@ export default function MemberPortalModal() {
                               <div className="mt-3">
                                 {(event.price && event.price > 0) || (event.priceTiers && event.priceTiers.length > 0) ? (
                                   paidEventIds.has(event.id) ? (
-                                    <div className="w-full py-2.5 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-[10px] uppercase flex items-center justify-center gap-2">
-                                      <CheckCircle2 className="w-3.5 h-3.5" />
-                                      Registered
+                                    <div className="space-y-1.5">
+                                      <div className="w-full py-2.5 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-[10px] uppercase flex items-center justify-center gap-2">
+                                        <CheckCircle2 className="w-3.5 h-3.5" />
+                                        Registered
+                                      </div>
+                                      {event.checkInEnabled && (
+                                        <button
+                                          onClick={() => handleViewMemberTicket(event)}
+                                          disabled={ticketLoadingId === event.id}
+                                          className="w-full py-2 rounded border border-luxury-gold/30 hover:border-luxury-gold/60 text-luxury-gold font-sans font-black tracking-widest text-[9px] uppercase transition-colors cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60"
+                                        >
+                                          {ticketLoadingId === event.id ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
+                                          View Ticket
+                                        </button>
+                                      )}
+                                      {ticketErrorById[event.id] && (
+                                        <p className="text-[9px] text-red-500 text-center">{ticketErrorById[event.id]}</p>
+                                      )}
                                     </div>
                                   ) : (
                                     <div className="space-y-1.5">
@@ -1729,6 +1771,8 @@ export default function MemberPortalModal() {
             }}
           />
         )}
+
+        {viewingTicket && <EventTicketModal ticket={viewingTicket} onClose={() => setViewingTicket(null)} />}
       </div>
     </AnimatePresence>
   );

@@ -320,6 +320,11 @@ export interface GuestEventProgress {
   tierLabel: string | null;
   fullyPaid: boolean;
   currency: string;
+  // Only present once fullyPaid, and only for an event with QR check-in
+  // turned on — see EliteEvent.checkInEnabled.
+  name?: string;
+  eventTitle?: string;
+  ticketToken?: string;
 }
 
 export async function fetchGuestEventProgress(eventId: string, email: string): Promise<GuestEventProgress> {

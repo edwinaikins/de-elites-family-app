@@ -93,6 +93,24 @@ export async function initializeEventPayment(
   return handleJson(res);
 }
 
+// QR check-in ticket for a fully-paid event (see EliteEvent.checkInEnabled)
+// — generated lazily server-side the first time it's asked for, so calling
+// this again later always returns the same token. Throws if the member
+// isn't fully paid yet, or the event doesn't use check-in.
+export interface EventTicket {
+  token: string;
+  name: string;
+  eventTitle: string;
+  tierLabel: string | null;
+  paid: number;
+  target: number | null;
+}
+
+export async function fetchEventTicket(token: string, eventId: string): Promise<EventTicket> {
+  const res = await fetch(`/api/payments/events/${encodeURIComponent(eventId)}/ticket`, { headers: authHeaders(token) });
+  return handleJson(res);
+}
+
 // --- Executive Dues ---
 // A second, separate recurring dues stream billed on top of regular welfare
 // dues — only members with executiveDuesAmount > 0 owe anything. Same

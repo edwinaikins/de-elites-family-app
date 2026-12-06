@@ -127,6 +127,16 @@ export interface EliteEvent {
   priceTiers?: PriceTier[];
   // This event's own photo/video collection (see MediaItem above).
   media?: MediaItem[];
+  // QR ticket check-in — when true, anyone who's fully paid for this event
+  // (see EventPayment.targetAmount) can pull up a QR ticket, and whoever
+  // holds `doorStaffKey` can scan+verify those tickets at
+  // "/checkin/<eventId>/<doorStaffKey>" without needing a CMS admin login.
+  // Both are plain fields on the event's own JSON record (same as
+  // priceTiers above) — no separate access-control system, just a shared
+  // secret handed out as a link. Regenerating the key (a fresh random
+  // value) immediately invalidates any previously shared door link.
+  checkInEnabled?: boolean;
+  doorStaffKey?: string;
 }
 
 export interface HeroConfig {
@@ -269,6 +279,14 @@ export interface EventPayment {
   // was created so later balance checks don't depend on the event's
   // current CMS config. Unset on a row from before this field existed.
   targetAmount?: number;
+  // A random opaque id issued once this row becomes the fully-paid
+  // "commitment" row for its event+payer (see getEventPaymentProgress in
+  // server.ts) — encoded as this payer's QR ticket. `checkedInAt` is set
+  // the first time door staff scans and confirms it; left unset for anyone
+  // who hasn't requested their ticket yet (it's generated lazily on first
+  // fetch, not at payment time).
+  ticketToken?: string;
+  checkedInAt?: string;
   paidAt?: string;
   createdAt: string;
 }

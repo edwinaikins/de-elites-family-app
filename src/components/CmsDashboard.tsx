@@ -6,7 +6,7 @@ import {
   Award, Compass, Image, Calendar, Film,
   X, Check, AlertCircle, LogOut, Pencil,
   UserCheck, Loader2, Mail, Phone, Wallet, Ticket, UserPlus, Download,
-  Receipt, BarChart3, TrendingDown, TrendingUp,
+  Receipt, BarChart3, TrendingDown, TrendingUp, QrCode,
 } from 'lucide-react';
 import { useCms } from '../context/CmsContext';
 import { ImageUpload } from './ImageUpload';
@@ -1263,6 +1263,23 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
     setLocalEvents(prev => prev.map(e => e.id === id ? { ...e, [field]: value } : e));
   };
 
+  // QR check-in (EliteEvent.checkInEnabled/doorStaffKey) — turning it on
+  // for the first time mints a fresh random door-staff key right away, so
+  // there's always a usable link to copy the moment the checkbox is
+  // ticked; turning it off leaves the key in place (harmless — the
+  // scanner page itself checks checkInEnabled too) so re-enabling later
+  // doesn't hand out a different link than whatever was already shared.
+  const generateDoorStaffKey = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`).replace(/-/g, '');
+  const handleToggleCheckIn = (eventId: string, enabled: boolean) => {
+    setLocalEvents(prev => prev.map(e => e.id === eventId
+      ? { ...e, checkInEnabled: enabled, doorStaffKey: e.doorStaffKey || generateDoorStaffKey() }
+      : e));
+  };
+  const handleRegenerateDoorKey = (eventId: string) => {
+    if (!window.confirm('Regenerate the door-staff link? Anyone using the old link will stop being able to check guests in.')) return;
+    setLocalEvents(prev => prev.map(e => e.id === eventId ? { ...e, doorStaffKey: generateDoorStaffKey() } : e));
+  };
+
   // Category-based "minimum contribution" pricing tiers (see
   // EliteEvent.priceTiers) — an alternative to a single flat `price` for an
   // event like "Sunset Jams" where Executives/Guys/Ladies each have their
@@ -2328,6 +2345,45 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                                   label="Payment Link"
                                   className="shrink-0"
                                 />
+                              </div>
+                            )}
+
+                            {((event.price && event.price > 0) || (event.priceTiers && event.priceTiers.length > 0)) && (
+                              <div className="bg-jet-black/60 border border-gray-900 rounded p-3 space-y-3">
+                                <label className="flex items-center gap-2.5 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={!!event.checkInEnabled}
+                                    onChange={(e) => handleToggleCheckIn(event.id, e.target.checked)}
+                                    className="w-4 h-4 accent-luxury-gold cursor-pointer"
+                                  />
+                                  <span className="font-sans text-[10px] font-black uppercase tracking-widest text-gray-400 flex items-center gap-1.5">
+                                    <QrCode className="w-3.5 h-3.5 text-luxury-gold" /> QR Check-In
+                                  </span>
+                                </label>
+                                <p className="text-[9px] text-gray-500 leading-relaxed">
+                                  Once fully paid, a guest or member can pull up a QR ticket. Share the link below with door staff — they don't need a CMS login — so they can scan and check people in as they arrive.
+                                </p>
+                                {event.checkInEnabled && event.doorStaffKey && (
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <ShareButton
+                                      title={`${event.title} — Door Check-In`}
+                                      text={`Scan tickets for ${event.title}`}
+                                      path={`/checkin/${event.id}/${event.doorStaffKey}`}
+                                      variant="full"
+                                      label="Door Staff Link"
+                                      className="shrink-0"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRegenerateDoorKey(event.id)}
+                                      title="Invalidate the current link and generate a new one"
+                                      className="text-[9px] font-sans font-black uppercase tracking-widest text-gray-500 hover:text-red-400 transition-colors cursor-pointer flex items-center gap-1"
+                                    >
+                                      <RefreshCw className="w-3 h-3" /> Regenerate Link
+                                    </button>
+                                  </div>
+                                )}
                               </div>
                             )}
 

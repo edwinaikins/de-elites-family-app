@@ -18,6 +18,7 @@ import MemberPortalModal from './components/MemberPortalModal';
 import JoinApplicationModal from './components/JoinApplicationModal';
 import MockPaystackCheckout from './components/MockPaystackCheckout';
 import WelfarePage from './components/WelfarePage';
+import CheckInScanner from './components/CheckInScanner';
 import { CmsProvider, useCms } from './context/CmsContext';
 import { MemberAuthProvider } from './context/MemberAuthContext';
 
@@ -128,7 +129,22 @@ function AppContent() {
   );
 }
 
+// The door-staff QR check-in scanner ("/checkin/<eventId>/<doorStaffKey>",
+// see EliteEvent.checkInEnabled/doorStaffKey) is checked for BEFORE any of
+// the normal providers below — it has no login, doesn't need CmsProvider's
+// public-site data fetch or MemberAuthContext, and should load as fast as
+// possible for whoever's standing at the door with it open on their phone.
+function matchCheckInPath(pathname: string): { eventId: string; doorKey: string } | null {
+  const match = pathname.replace(/\/+$/, '').match(/^\/checkin\/([^/]+)\/([^/]+)$/);
+  return match ? { eventId: decodeURIComponent(match[1]), doorKey: decodeURIComponent(match[2]) } : null;
+}
+
 export default function App() {
+  const checkIn = typeof window !== 'undefined' ? matchCheckInPath(window.location.pathname) : null;
+  if (checkIn) {
+    return <CheckInScanner eventId={checkIn.eventId} doorKey={checkIn.doorKey} />;
+  }
+
   return (
     <CmsProvider>
       <MemberAuthProvider>

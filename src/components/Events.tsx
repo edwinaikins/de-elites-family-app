@@ -12,11 +12,13 @@ import { usePaymentsConfig } from '../hooks/usePaymentsConfig';
 import { EliteEvent, EventRsvpResponse } from '../types';
 import { consumeDeepLinkId } from '../lib/share';
 import { initializeGuestEventPayment, verifyGuestEventPayment, fetchGuestEventProgress, GuestEventProgress } from '../lib/cmsClient';
+import { fetchEventTicket } from '../lib/memberClient';
 import { payWithPaystack } from '../lib/paystack';
 import ShareButton from './ShareButton';
 import EventTierFields from './EventTierFields';
 import EventAmountField from './EventAmountField';
 import EventTierCheckoutModal from './EventTierCheckoutModal';
+import EventTicketModal, { TicketData } from './EventTicketModal';
 
 const RSVP_LABEL: Record<EventRsvpResponse, string> = { yes: 'Yes, Attending', no: 'Not Attending', maybe: 'Maybe' };
 
@@ -38,7 +40,7 @@ const eventDisplayAmount = (event: EliteEvent): number | null => {
 
 export default function Events() {
   const { events } = useCms();
-  const { member, openPortal } = useMemberAuth();
+  const { member, token, openPortal } = useMemberAuth();
   const { paidEventIds, progressByEventId, payingId, errorById, payForEvent } = useEventPayments(events);
   const { rsvpByEventId, submittingId: rsvpSubmittingId, errorById: rsvpErrorById, rsvpForEvent } = useEventRsvp();
   const { mock: mockPayments } = usePaymentsConfig();
@@ -72,6 +74,35 @@ export default function Events() {
   // EventTierCheckoutModal, then hands off to the same payForEvent/Paystack
   // flow either way.
   const [memberTierEvent, setMemberTierEvent] = useState<EliteEvent | null>(null);
+
+  // QR check-in ticket (see EliteEvent.checkInEnabled) — one shared modal
+  // for both the member and guest flows below, fed from whichever one
+  // fetched it.
+  const [viewingTicket, setViewingTicket] = useState<TicketData | null>(null);
+  const [ticketLoadingId, setTicketLoadingId] = useState<string | null>(null);
+  const [ticketErrorById, setTicketErrorById] = useState<Record<string, string>>({});
+
+  const handleViewMemberTicket = async (event: EliteEvent) => {
+    if (!token) return;
+    setTicketLoadingId(event.id);
+    setTicketErrorById((prev) => ({ ...prev, [event.id]: '' }));
+    try {
+      const ticket = await fetchEventTicket(token, event.id);
+      setViewingTicket({
+        token: ticket.token,
+        name: ticket.name,
+        eventTitle: ticket.eventTitle,
+        tierLabel: ticket.tierLabel,
+        paid: ticket.paid,
+        target: ticket.target,
+        currency: event.currency,
+      });
+    } catch (err: any) {
+      setTicketErrorById((prev) => ({ ...prev, [event.id]: err.message || 'Failed to load your ticket.' }));
+    } finally {
+      setTicketLoadingId(null);
+    }
+  };
 
   const openGuestCheckout = (event: EliteEvent) => {
     setGuestCheckoutEvent(event);
@@ -184,9 +215,30 @@ export default function Events() {
         mock: init.mock,
       });
       await verifyGuestEventPayment(reference, channel);
+      const paidEmail = guestEmail.trim();
       closeGuestCheckout();
       setGuestSuccessEventId(event.id);
       setTimeout(() => setGuestSuccessEventId(null), 6000);
+      // If this payment finished the event off and check-in is on, pull the
+      // ticket up right away instead of making them re-enter their email —
+      // failing silently here just means they see the plain success banner
+      // and can still fetch it later from "Already Paid In Full".
+      try {
+        const prog = await fetchGuestEventProgress(event.id, paidEmail);
+        if (prog.ticketToken) {
+          setViewingTicket({
+            token: prog.ticketToken,
+            name: prog.name || 'Guest',
+            eventTitle: prog.eventTitle || event.title,
+            tierLabel: prog.tierLabel,
+            paid: prog.paid,
+            target: prog.target,
+            currency: prog.currency || event.currency,
+          });
+        }
+      } catch {
+        // Non-critical — see comment above.
+      }
     } catch (err: any) {
       setGuestError(err.message || 'Payment could not be completed.');
     } finally {
@@ -428,9 +480,25 @@ export default function Events() {
                         Payment Successful
                       </div>
                     ) : paidEventIds.has(event.id) ? (
-                      <div className="w-full py-3 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-xs uppercase flex items-center justify-center gap-2">
-                        <CheckCircle2 className="w-4 h-4" />
-                        Registered
+                      <div className="space-y-1.5">
+                        <div className="w-full py-3 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-xs uppercase flex items-center justify-center gap-2">
+                          <CheckCircle2 className="w-4 h-4" />
+                          Registered
+                        </div>
+                        {event.checkInEnabled && (
+                          <button
+                            type="button"
+                            onClick={() => handleViewMemberTicket(event)}
+                            disabled={ticketLoadingId === event.id}
+                            className="w-full py-2.5 rounded border border-luxury-gold/30 hover:border-luxury-gold/60 text-luxury-gold font-sans font-black tracking-widest text-[10px] uppercase transition-colors cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60"
+                          >
+                            {ticketLoadingId === event.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                            View Ticket
+                          </button>
+                        )}
+                        {ticketErrorById[event.id] && (
+                          <p className="text-[9px] text-red-500 text-center">{ticketErrorById[event.id]}</p>
+                        )}
                       </div>
                     ) : member ? (
                       <div className="space-y-1.5">
@@ -691,9 +759,35 @@ export default function Events() {
             </p>
 
             {guestProgress?.fullyPaid ? (
-              <div className="w-full py-3 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-xs uppercase flex items-center justify-center gap-2">
-                <CheckCircle2 className="w-4 h-4" />
-                Already Paid In Full
+              <div className="space-y-1.5">
+                <div className="w-full py-3 rounded bg-green-950/20 border border-green-900/40 text-green-400 font-sans font-black tracking-widest text-xs uppercase flex items-center justify-center gap-2">
+                  <CheckCircle2 className="w-4 h-4" />
+                  Already Paid In Full
+                </div>
+                {guestProgress.ticketToken && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prog = guestProgress;
+                      const ev = guestCheckoutEvent;
+                      closeGuestCheckout();
+                      if (prog?.ticketToken && ev) {
+                        setViewingTicket({
+                          token: prog.ticketToken,
+                          name: prog.name || 'Guest',
+                          eventTitle: prog.eventTitle || ev.title,
+                          tierLabel: prog.tierLabel,
+                          paid: prog.paid,
+                          target: prog.target,
+                          currency: prog.currency || ev.currency,
+                        });
+                      }
+                    }}
+                    className="w-full py-2.5 rounded border border-luxury-gold/30 hover:border-luxury-gold/60 text-luxury-gold font-sans font-black tracking-widest text-[10px] uppercase transition-colors cursor-pointer"
+                  >
+                    View Ticket
+                  </button>
+                )}
               </div>
             ) : (
               <form onSubmit={handleGuestPay} className="space-y-3">
@@ -788,6 +882,12 @@ export default function Events() {
             if (ev) payForEvent(ev.id, { tierId, amount });
           }}
         />
+      )}
+
+      {/* QR check-in ticket — opened from either the member "Registered"
+          state or the guest "Already Paid In Full" state above. */}
+      {viewingTicket && (
+        <EventTicketModal ticket={viewingTicket} onClose={() => setViewingTicket(null)} />
       )}
     </section>
   );
