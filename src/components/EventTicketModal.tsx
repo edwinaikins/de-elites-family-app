@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
-import { X, CheckCircle2 } from 'lucide-react';
+import { X, CheckCircle2, Download } from 'lucide-react';
 import { toDataURL } from 'qrcode';
 
 // Shown to a member or guest once they're fully paid for a QR-check-in
@@ -74,8 +74,18 @@ export default function EventTicketModal({ ticket, onClose }: { ticket: TicketDa
           )}
         </div>
 
+        {qrDataUrl && (
+          <a
+            href={qrDataUrl}
+            download={`ticket-${ticket.name.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}.png`}
+            className="inline-flex items-center justify-center gap-1.5 text-luxury-gold hover:text-luxury-gold/80 font-sans font-black tracking-widest text-[9px] uppercase transition-colors mb-4"
+          >
+            <Download className="w-3 h-3" /> Download QR
+          </a>
+        )}
+
         <p className="text-[9px] text-gray-600 leading-relaxed">
-          Show this QR code at the door to check in — a screenshot works fine too.
+          Show this QR code at the door to check in — a screenshot (or this download) works fine too.
         </p>
       </motion.div>
     </div>

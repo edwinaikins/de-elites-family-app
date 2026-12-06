@@ -382,6 +382,27 @@ export async function createManualPayment(input: ManualPaymentInput): Promise<Ad
   return handleJson(res);
 }
 
+// Admin convenience: pull up (and lazily issue) the QR check-in ticket for
+// any successful event payment row, including a guest entry with no email
+// on file — the public self-service ticket views (fetchEventTicket /
+// fetchGuestEventProgress) both need an identity the payer supplies
+// themselves, which a manually-logged guest payment may not have. Lets an
+// admin view/download a guest's ticket and forward it to them directly
+// (e.g. over WhatsApp) instead.
+export interface AdminEventTicket {
+  token: string;
+  name: string;
+  eventTitle: string;
+  tierLabel: string | null;
+  paid: number;
+  target: number | null;
+}
+
+export async function fetchAdminEventTicket(paymentId: string): Promise<AdminEventTicket> {
+  const res = await fetch(`/api/admin/payments/event/${encodeURIComponent(paymentId)}/ticket`);
+  return handleJson(res);
+}
+
 export async function deleteAdminPayment(type: 'dues' | 'event' | 'executive-dues' | 'bill', id: string): Promise<void> {
   const res = await fetch(`/api/admin/payments/${type}/${encodeURIComponent(id)}`, { method: 'DELETE' });
   await handleJson(res);

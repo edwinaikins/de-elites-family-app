@@ -2808,6 +2808,61 @@ app.delete("/api/admin/expenditures/:id", async (req, res) => {
   }
 });
 
+// Shared by POST /api/admin/payments (type: 'event') and the bulk-import
+// endpoint below. Unlike a self-service payment (which always resolves its
+// own tier/target from the event's CURRENT price tiers — see
+// resolveEventPaymentAmount), a manually-logged entry is handed its
+// tierLabel/targetAmount directly by the admin (or whoever's doing the data
+// entry) and just stores them as-is. Leaving both unset keeps the old,
+// untiered behavior (fine for a flat-price event or plain bookkeeping); a
+// tiered event's payment needs them set to ever register as "fully paid".
+async function insertManualEventPayment(params: {
+  eventId?: string | null;
+  eventTitle: string;
+  memberId?: string | null;
+  guestName?: string | null;
+  amount: number;
+  currency?: string | null;
+  channel?: string | null;
+  status?: string | null;
+  tierLabel?: string | null;
+  targetAmount?: number | null;
+}) {
+  const db = getPool();
+  let member: any = null;
+  if (params.memberId) {
+    const memberRes = await db.query("SELECT * FROM member_accounts WHERE id = $1", [params.memberId]);
+    member = memberRes.rows[0];
+    if (!member) throw new Error(`Member not found: ${params.memberId}`);
+  }
+  const guestName = !params.memberId && params.guestName ? params.guestName.trim() : "";
+  if (!params.memberId && !guestName) {
+    throw new Error("A member or guest name is required.");
+  }
+  const currency = (params.currency && params.currency.trim() ? params.currency.trim().toUpperCase() : "") || member?.currency || getDuesCurrency();
+  const channel = params.channel && params.channel.trim() ? params.channel.trim() : "cash";
+  const status = params.status && ["pending", "success", "failed"].includes(params.status) ? params.status : "success";
+  const id = `ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const reference = `manual-event-${params.memberId || "guest"}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const result = await db.query(
+    `INSERT INTO event_payments
+       (id, member_id, event_id, event_title, amount, currency, reference, status, channel, guest_name, tier_label, target_amount, paid_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, CASE WHEN $8 = 'success' THEN now() ELSE NULL END)
+     RETURNING *`,
+    [
+      id, params.memberId || null, params.eventId || "manual", params.eventTitle, params.amount, currency,
+      reference, status, channel, params.memberId ? null : guestName, params.tierLabel || null, params.targetAmount ?? null,
+    ]
+  );
+  return {
+    ...result.rows[0],
+    full_name: member ? member.full_name : guestName,
+    email: member ? member.email : null,
+    type: "event",
+    label: result.rows[0].event_title,
+  };
+}
+
 // Manually log a payment collected outside Paystack (cash, bank transfer,
 // cheque, etc.) so reconciliation stays complete even for offline
 // collections. Defaults to status 'success' since a manual entry is
@@ -2822,8 +2877,11 @@ app.post("/api/admin/payments", async (req, res) => {
       return res.status(400).json({ success: false, error: "type must be 'dues', 'executive-dues', or 'event'." });
     }
     const memberId = typeof b.memberId === "string" ? b.memberId : "";
-    if (!memberId) {
-      return res.status(400).json({ success: false, error: "A member is required." });
+    const guestName = typeof b.guestName === "string" ? b.guestName.trim() : "";
+    // Only an 'event' payment may be logged for a guest (no member account)
+    // — dues/executive-dues always belong to a member.
+    if (!memberId && !(type === "event" && guestName)) {
+      return res.status(400).json({ success: false, error: type === "event" ? "A member or guest name is required." : "A member is required." });
     }
     const amount = Number(b.amount);
     if (!Number.isFinite(amount) || amount <= 0) {
@@ -2832,11 +2890,14 @@ app.post("/api/admin/payments", async (req, res) => {
     const status = ["pending", "success", "failed"].includes(b.status) ? b.status : "success";
 
     const db = getPool();
-    const memberRes = await db.query("SELECT * FROM member_accounts WHERE id = $1", [memberId]);
-    const member = memberRes.rows[0];
-    if (!member) return res.status(404).json({ success: false, error: "Member not found." });
+    let member: any = null;
+    if (memberId) {
+      const memberRes = await db.query("SELECT * FROM member_accounts WHERE id = $1", [memberId]);
+      member = memberRes.rows[0];
+      if (!member) return res.status(404).json({ success: false, error: "Member not found." });
+    }
 
-    const currency = typeof b.currency === "string" && b.currency.trim() ? b.currency.trim().toUpperCase() : member.currency;
+    const currency = typeof b.currency === "string" && b.currency.trim() ? b.currency.trim().toUpperCase() : (member?.currency || getDuesCurrency());
     const channel = typeof b.channel === "string" && b.channel.trim() ? b.channel.trim() : "cash";
 
     let row: any;
@@ -2867,21 +2928,117 @@ app.post("/api/admin/payments", async (req, res) => {
       if (!eventTitle) {
         return res.status(400).json({ success: false, error: "An event title is required." });
       }
-      const id = `ep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const reference = `manual-event-${memberId}-${Date.now()}`;
-      const result = await db.query(
-        `INSERT INTO event_payments (id, member_id, event_id, event_title, amount, currency, reference, status, channel, paid_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $8 = 'success' THEN now() ELSE NULL END)
-         RETURNING *`,
-        [id, memberId, eventId || "manual", eventTitle, amount, currency, reference, status, channel]
-      );
-      row = { ...result.rows[0], full_name: member.full_name, email: member.email, type: "event", label: result.rows[0].event_title };
+      const tierLabel = typeof b.tierLabel === "string" && b.tierLabel.trim() ? b.tierLabel.trim() : null;
+      const targetAmount = b.targetAmount != null && Number.isFinite(Number(b.targetAmount)) ? Number(b.targetAmount) : null;
+      try {
+        row = await insertManualEventPayment({
+          eventId: eventId || null, eventTitle, memberId: memberId || null, guestName,
+          amount, currency, channel, status, tierLabel, targetAmount,
+        });
+      } catch (e: any) {
+        return res.status(400).json({ success: false, error: e.message || "Failed to log payment." });
+      }
     }
 
     res.json({ success: true, data: mapAdminPaymentRow(row) });
   } catch (error: any) {
     console.error("Failed to create manual payment:", error);
     res.status(500).json({ success: false, error: error.message || "Failed to log payment." });
+  }
+});
+
+// One-off/batch version of the event branch above — logs several event
+// payments (a mix of members and guests) against the same event in one
+// request, e.g. reconciling a backlog of offline contributions collected
+// before QR check-in existed. Each entry is independent: one bad entry is
+// reported, not thrown, so the rest still go through.
+app.post("/api/admin/payments/bulk-event", async (req, res) => {
+  try {
+    const b = req.body || {};
+    const eventId = typeof b.eventId === "string" ? b.eventId.trim() : "";
+    let eventTitle = typeof b.eventTitle === "string" ? b.eventTitle.trim() : "";
+    if (eventId) {
+      const event = await getEventById(eventId);
+      if (event) eventTitle = event.title;
+    }
+    if (!eventTitle) return res.status(400).json({ success: false, error: "An event title (or valid eventId) is required." });
+    const entries = Array.isArray(b.entries) ? b.entries : [];
+    if (entries.length === 0) return res.status(400).json({ success: false, error: "entries must be a non-empty array." });
+
+    const logged: any[] = [];
+    const failed: any[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i] || {};
+      const amount = Number(e.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        failed.push({ index: i, error: "Invalid amount.", input: e });
+        continue;
+      }
+      try {
+        const row = await insertManualEventPayment({
+          eventId: eventId || null,
+          eventTitle,
+          memberId: typeof e.memberId === "string" ? e.memberId : null,
+          guestName: typeof e.guestName === "string" ? e.guestName : null,
+          amount,
+          currency: typeof e.currency === "string" ? e.currency : undefined,
+          channel: typeof e.channel === "string" ? e.channel : undefined,
+          status: typeof e.status === "string" ? e.status : undefined,
+          tierLabel: typeof e.tierLabel === "string" ? e.tierLabel : null,
+          targetAmount: e.targetAmount != null ? Number(e.targetAmount) : null,
+        });
+        logged.push(mapAdminPaymentRow(row));
+      } catch (err: any) {
+        failed.push({ index: i, error: err.message || "Failed to log.", input: e });
+      }
+    }
+    res.json({ success: true, data: { logged, failed } });
+  } catch (error: any) {
+    console.error("Failed to bulk-log event payments:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to log payments." });
+  }
+});
+
+// Admin convenience: pull up (and lazily issue) the QR check-in ticket for
+// any successful event-payment row by its own id — including a guest entry
+// that has no email on file, which is otherwise the only identity the
+// public self-service ticket views (member JWT, or a guest re-typing their
+// email) have to go on. Lets an admin view/download a guest's ticket
+// themselves and forward it on (e.g. over WhatsApp) ahead of the event.
+app.get("/api/admin/payments/event/:id/ticket", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const db = getPool();
+    const rowRes = await db.query(
+      `SELECT ep.*, ma.full_name AS member_full_name FROM event_payments ep
+       LEFT JOIN member_accounts ma ON ma.id = ep.member_id
+       WHERE ep.id = $1`,
+      [id]
+    );
+    const row = rowRes.rows[0];
+    if (!row) return res.status(404).json({ success: false, error: "Payment not found." });
+    if (row.status !== "success") {
+      return res.status(400).json({ success: false, error: "This payment isn't marked successful yet." });
+    }
+    const event = row.event_id ? await getEventById(row.event_id) : null;
+    if (!event || !event.checkInEnabled) {
+      return res.status(400).json({ success: false, error: "This event doesn't use QR check-in." });
+    }
+    const token = await ensureTicketToken(row.id);
+    res.json({
+      success: true,
+      data: {
+        token,
+        name: row.member_full_name || row.guest_name || "Guest",
+        eventTitle: row.event_title,
+        tierLabel: row.tier_label || null,
+        paid: Number(row.amount),
+        target: row.target_amount != null ? Number(row.target_amount) : null,
+      },
+    });
+  } catch (error: any) {
+    console.error("Failed to load admin event ticket:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to load ticket." });
   }
 });
 

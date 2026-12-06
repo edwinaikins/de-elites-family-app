@@ -12,6 +12,7 @@ import { useCms } from '../context/CmsContext';
 import { ImageUpload } from './ImageUpload';
 import { BulkMediaUpload } from './BulkMediaUpload';
 import ShareButton from './ShareButton';
+import EventTicketModal, { TicketData } from './EventTicketModal';
 import { Pillar, Leader, GalleryItem, EliteEvent, MediaItem, HeroConfig, CmsUser, MemberApplication, MemberAccount, WelfareDuesPayment, EventPayment, MemberBill, AdminEventRsvp, AdminPaymentRecord, ManualPaymentInput, AdminPaymentUpdate, MemberSignupRequest, Expenditure, DefaultersReport, FinancialSummaryReport, MemberStatementReport } from '../types';
 import {
   fetchMemberApplications, updateMemberApplicationStatus, deleteMemberApplication, UploadedMediaItem,
@@ -21,7 +22,7 @@ import {
   fetchAllMemberAccounts, createMemberAccount, updateMemberAccount, deleteMemberAccount, resendMemberCredentials,
   fetchMemberDuesHistoryAdmin, fetchMemberEventPaymentsAdmin, fetchAllPaymentsAdmin,
   fetchMemberExecutiveDuesHistoryAdmin, fetchMemberBillsAdmin,
-  createManualPayment, deleteAdminPayment, updateAdminPayment,
+  createManualPayment, deleteAdminPayment, updateAdminPayment, fetchAdminEventTicket,
   createBill, updateBill, deleteBill,
   fetchEventRsvpsAdmin,
   fetchSignupRequests, approveSignupRequest, rejectSignupRequest, deleteSignupRequest,
@@ -146,6 +147,33 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
   const [paymentsSearch, setPaymentsSearch] = useState('');
   const [paymentsTypeFilter, setPaymentsTypeFilter] = useState<'all' | 'dues' | 'event' | 'executive-dues' | 'bill'>('all');
   const [paymentsStatusFilter, setPaymentsStatusFilter] = useState<'all' | 'success' | 'pending' | 'failed'>('all');
+
+  // QR check-in ticket for a successful event payment row, viewed/downloaded
+  // from the Payments table itself (see fetchAdminEventTicket) — the only
+  // way an admin can pull up a GUEST payment's ticket, since a guest's
+  // self-service views need an email/identity that a manually-logged entry
+  // may never have had.
+  const [viewingAdminTicket, setViewingAdminTicket] = useState<TicketData | null>(null);
+  const [adminTicketLoadingId, setAdminTicketLoadingId] = useState<string | null>(null);
+  const handleViewAdminTicket = async (p: AdminPaymentRecord) => {
+    setAdminTicketLoadingId(p.id);
+    try {
+      const ticket = await fetchAdminEventTicket(p.id);
+      setViewingAdminTicket({
+        token: ticket.token,
+        name: ticket.name,
+        eventTitle: ticket.eventTitle,
+        tierLabel: ticket.tierLabel,
+        paid: ticket.paid,
+        target: ticket.target,
+        currency: p.currency,
+      });
+    } catch (err: any) {
+      window.alert(err.message || 'Failed to load this ticket.');
+    } finally {
+      setAdminTicketLoadingId(null);
+    }
+  };
 
   // Editing a manually-logged payment inline, right in the Payments table —
   // only ever offered for a payment that was logged manually in the first
@@ -4058,6 +4086,17 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                                   </td>
                                   <td className="px-4 py-3 text-right">
                                     <div className="flex items-center justify-end gap-1.5">
+                                      {p.type === 'event' && p.status === 'success' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleViewAdminTicket(p)}
+                                          disabled={adminTicketLoadingId === p.id}
+                                          className="inline-flex items-center justify-center p-1.5 rounded border border-gray-800 text-gray-500 hover:text-luxury-gold hover:border-luxury-gold/60 hover:bg-luxury-gold/10 transition-colors disabled:opacity-50"
+                                          title="View / download this person's check-in QR ticket"
+                                        >
+                                          {adminTicketLoadingId === p.id ? <Loader2 size={12} className="animate-spin" /> : <Ticket size={12} />}
+                                        </button>
+                                      )}
                                       {manual ? (
                                         <button
                                           type="button"
@@ -4836,6 +4875,8 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
         </div>
 
       </motion.div>
+
+      {viewingAdminTicket && <EventTicketModal ticket={viewingAdminTicket} onClose={() => setViewingAdminTicket(null)} />}
 
     </div>
   );

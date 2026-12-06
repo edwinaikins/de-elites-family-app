@@ -392,6 +392,19 @@ export interface ManualPaymentInput {
   // longer be listed.
   eventId?: string;
   eventTitle?: string;
+  // type === 'event' only, and only when memberId is omitted — logs this
+  // as a guest payment (no member account) under this display name instead.
+  // Exactly one of memberId/guestName is required for an event payment.
+  guestName?: string;
+  // type === 'event' only — which price-tier category this contribution
+  // counts toward (see EliteEvent.priceTiers) and the amount that category
+  // requires, so this row can be recognized as "fully paid" (and so become
+  // eligible for a QR check-in ticket) the same way a self-service tiered
+  // payment is. Left unset, the row carries no tier/target of its own (the
+  // old behavior) — fine for untiered dues-style bookkeeping, but a tiered
+  // event payment logged without these will never show as fully paid.
+  tierLabel?: string;
+  targetAmount?: number;
 }
 
 // PATCH /api/admin/payments/:type/:id — editing a manually-logged payment
