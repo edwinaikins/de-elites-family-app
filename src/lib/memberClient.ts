@@ -403,6 +403,32 @@ export async function fetchAdminEventTicket(paymentId: string): Promise<AdminEve
   return handleJson(res);
 }
 
+// Reverts a mistaken/accidental door-staff scan (see AdminPaymentRecord.
+// checkedInAt) — clears the check-in time so the next real scan sets it
+// fresh.
+export async function undoAdminCheckIn(paymentId: string): Promise<void> {
+  const res = await fetch(`/api/admin/payments/event/${encodeURIComponent(paymentId)}/undo-checkin`, { method: 'POST' });
+  await handleJson(res);
+}
+
+// Every successful event-payment's QR ticket for one event in a single
+// call — used to bulk-generate/download tickets ahead of an event rather
+// than pulling each one up individually.
+export interface EventTicketListItem {
+  id: string;
+  name: string;
+  tierLabel: string | null;
+  paid: number;
+  target: number | null;
+  checkedIn: boolean;
+  token: string;
+}
+
+export async function fetchAdminEventTicketList(eventId: string): Promise<{ eventTitle: string; tickets: EventTicketListItem[] }> {
+  const res = await fetch(`/api/admin/events/${encodeURIComponent(eventId)}/tickets`);
+  return handleJson(res);
+}
+
 export async function deleteAdminPayment(type: 'dues' | 'event' | 'executive-dues' | 'bill', id: string): Promise<void> {
   const res = await fetch(`/api/admin/payments/${type}/${encodeURIComponent(id)}`, { method: 'DELETE' });
   await handleJson(res);

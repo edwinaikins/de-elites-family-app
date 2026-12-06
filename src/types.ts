@@ -371,6 +371,11 @@ export interface AdminPaymentRecord {
   reference: string;
   status: PaymentStatus;
   paidAt?: string;
+  // Set only for an 'event' row, once door staff have scanned+confirmed
+  // this person's QR ticket (see EliteEvent.checkInEnabled). Undoing a
+  // mistaken scan clears this back to unset — see POST
+  // /api/admin/payments/event/:id/undo-checkin.
+  checkedInAt?: string;
   createdAt: string;
 }
 

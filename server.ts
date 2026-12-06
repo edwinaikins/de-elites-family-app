@@ -2562,6 +2562,11 @@ function mapAdminPaymentRow(row: any) {
     reference: row.reference,
     status: row.status,
     paidAt: row.paid_at || undefined,
+    // Set only for an 'event' row (see the main query above, which pulls in
+    // NULL for every other type) — when door staff have scanned+confirmed
+    // this person's QR ticket. See POST .../undo-checkin for reverting a
+    // mistaken scan.
+    checkedInAt: row.checked_in_at || undefined,
     createdAt: row.created_at,
   };
 }
@@ -2577,26 +2582,26 @@ app.get("/api/admin/payments", async (req, res) => {
     const result = await db.query(`
       SELECT wd.id, wd.member_id, ma.full_name, ma.email, 'dues' AS type,
              wd.period AS label, wd.amount, wd.currency, wd.channel, NULL::text AS tier_label,
-             wd.reference, wd.status, wd.paid_at, wd.created_at
+             wd.reference, wd.status, wd.paid_at, wd.created_at, NULL::timestamptz AS checked_in_at
       FROM welfare_dues_payments wd
       JOIN member_accounts ma ON ma.id = wd.member_id
       UNION ALL
       SELECT ep.id, ep.member_id, COALESCE(ma.full_name, ep.guest_name) AS full_name,
              COALESCE(ma.email, ep.guest_email) AS email, 'event' AS type,
              ep.event_title AS label, ep.amount, ep.currency, ep.channel, ep.tier_label,
-             ep.reference, ep.status, ep.paid_at, ep.created_at
+             ep.reference, ep.status, ep.paid_at, ep.created_at, ep.checked_in_at
       FROM event_payments ep
       LEFT JOIN member_accounts ma ON ma.id = ep.member_id
       UNION ALL
       SELECT xd.id, xd.member_id, ma.full_name, ma.email, 'executive-dues' AS type,
              xd.period AS label, xd.amount, xd.currency, xd.channel, NULL::text AS tier_label,
-             xd.reference, xd.status, xd.paid_at, xd.created_at
+             xd.reference, xd.status, xd.paid_at, xd.created_at, NULL::timestamptz AS checked_in_at
       FROM executive_dues_payments xd
       JOIN member_accounts ma ON ma.id = xd.member_id
       UNION ALL
       SELECT mb.id, mb.member_id, ma.full_name, ma.email, 'bill' AS type,
              mb.label AS label, mb.amount, mb.currency, mb.channel, NULL::text AS tier_label,
-             mb.reference, mb.status, mb.paid_at, mb.created_at
+             mb.reference, mb.status, mb.paid_at, mb.created_at, NULL::timestamptz AS checked_in_at
       FROM member_bills mb
       JOIN member_accounts ma ON ma.id = mb.member_id
       ORDER BY created_at DESC
@@ -3039,6 +3044,65 @@ app.get("/api/admin/payments/event/:id/ticket", async (req, res) => {
   } catch (error: any) {
     console.error("Failed to load admin event ticket:", error);
     res.status(500).json({ success: false, error: error.message || "Failed to load ticket." });
+  }
+});
+
+// Reverts a mistaken/accidental door-staff scan — clears checked_in_at so
+// the next real scan of this ticket sets it fresh. Confirming check-in is
+// deliberately idempotent (COALESCE — see POST /api/checkin/confirm) so it
+// can never silently overwrite a real check-in time; undoing one is a
+// separate, explicit admin action instead of just "confirm again".
+app.post("/api/admin/payments/event/:id/undo-checkin", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const db = getPool();
+    const result = await db.query(
+      "UPDATE event_payments SET checked_in_at = NULL WHERE id = $1 RETURNING id",
+      [id]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ success: false, error: "Payment not found." });
+    res.json({ success: true, data: { id } });
+  } catch (error: any) {
+    console.error("Failed to undo check-in:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to undo check-in." });
+  }
+});
+
+// Every successful event-payment's QR ticket for one event in a single
+// call — for bulk-downloading/distributing tickets ahead of time rather
+// than pulling each one up individually from the Payments table.
+app.get("/api/admin/events/:eventId/tickets", async (req, res) => {
+  try {
+    const { eventId } = req.params;
+    const event = await getEventById(eventId);
+    if (!event) return res.status(404).json({ success: false, error: "Event not found." });
+    const db = getPool();
+    const rowsRes = await db.query(
+      `SELECT ep.id, ep.guest_name, ep.tier_label, ep.amount, ep.target_amount, ep.checked_in_at,
+              ma.full_name AS member_full_name
+       FROM event_payments ep
+       LEFT JOIN member_accounts ma ON ma.id = ep.member_id
+       WHERE ep.event_id = $1 AND ep.status = 'success'
+       ORDER BY ep.created_at ASC`,
+      [eventId]
+    );
+    const tickets = [];
+    for (const row of rowsRes.rows) {
+      const token = await ensureTicketToken(row.id);
+      tickets.push({
+        id: row.id,
+        name: row.member_full_name || row.guest_name || "Guest",
+        tierLabel: row.tier_label || null,
+        paid: Number(row.amount),
+        target: row.target_amount != null ? Number(row.target_amount) : null,
+        checkedIn: !!row.checked_in_at,
+        token,
+      });
+    }
+    res.json({ success: true, data: { eventTitle: event.title, tickets } });
+  } catch (error: any) {
+    console.error("Failed to load event tickets:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to load tickets." });
   }
 });
 

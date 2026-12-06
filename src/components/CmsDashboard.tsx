@@ -6,7 +6,7 @@ import {
   Award, Compass, Image, Calendar, Film,
   X, Check, AlertCircle, LogOut, Pencil,
   UserCheck, Loader2, Mail, Phone, Wallet, Ticket, UserPlus, Download,
-  Receipt, BarChart3, TrendingDown, TrendingUp, QrCode,
+  Receipt, BarChart3, TrendingDown, TrendingUp, QrCode, CheckCircle2, Undo2,
 } from 'lucide-react';
 import { useCms } from '../context/CmsContext';
 import { ImageUpload } from './ImageUpload';
@@ -22,7 +22,7 @@ import {
   fetchAllMemberAccounts, createMemberAccount, updateMemberAccount, deleteMemberAccount, resendMemberCredentials,
   fetchMemberDuesHistoryAdmin, fetchMemberEventPaymentsAdmin, fetchAllPaymentsAdmin,
   fetchMemberExecutiveDuesHistoryAdmin, fetchMemberBillsAdmin,
-  createManualPayment, deleteAdminPayment, updateAdminPayment, fetchAdminEventTicket,
+  createManualPayment, deleteAdminPayment, updateAdminPayment, fetchAdminEventTicket, undoAdminCheckIn,
   createBill, updateBill, deleteBill,
   fetchEventRsvpsAdmin,
   fetchSignupRequests, approveSignupRequest, rejectSignupRequest, deleteSignupRequest,
@@ -172,6 +172,21 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
       window.alert(err.message || 'Failed to load this ticket.');
     } finally {
       setAdminTicketLoadingId(null);
+    }
+  };
+
+  const [undoCheckInLoadingId, setUndoCheckInLoadingId] = useState<string | null>(null);
+  const handleUndoCheckIn = async (p: AdminPaymentRecord) => {
+    if (!window.confirm(`Undo ${p.memberName}'s check-in? Their ticket will need to be scanned again at the door.`)) return;
+    setUndoCheckInLoadingId(p.id);
+    try {
+      await undoAdminCheckIn(p.id);
+      const refreshed = await fetchAllPaymentsAdmin();
+      setPayments(refreshed);
+    } catch (err: any) {
+      window.alert(err.message || 'Failed to undo this check-in.');
+    } finally {
+      setUndoCheckInLoadingId(null);
     }
   };
 
@@ -4074,6 +4089,11 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                                     {p.tierLabel && (
                                       <span className="block text-[9px] text-gray-500 truncate">{p.tierLabel}</span>
                                     )}
+                                    {p.checkedInAt && (
+                                      <span className="inline-flex items-center gap-1 mt-0.5 text-[8px] font-black uppercase tracking-widest text-green-400">
+                                        <CheckCircle2 size={9} /> Checked in {new Date(p.checkedInAt).toLocaleTimeString()}
+                                      </span>
+                                    )}
                                   </td>
                                   <td className="px-4 py-3 text-gray-400 text-[10px]">{formatChannel(p.channel)}</td>
                                   <td className="px-4 py-3 text-right font-mono text-gray-200 whitespace-nowrap">
@@ -4095,6 +4115,17 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                                           title="View / download this person's check-in QR ticket"
                                         >
                                           {adminTicketLoadingId === p.id ? <Loader2 size={12} className="animate-spin" /> : <Ticket size={12} />}
+                                        </button>
+                                      )}
+                                      {p.type === 'event' && p.checkedInAt && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleUndoCheckIn(p)}
+                                          disabled={undoCheckInLoadingId === p.id}
+                                          className="inline-flex items-center justify-center p-1.5 rounded border border-gray-800 text-gray-500 hover:text-yellow-400 hover:border-yellow-900/60 hover:bg-yellow-950/20 transition-colors disabled:opacity-50"
+                                          title="Undo this person's check-in (mistaken/duplicate scan)"
+                                        >
+                                          {undoCheckInLoadingId === p.id ? <Loader2 size={12} className="animate-spin" /> : <Undo2 size={12} />}
                                         </button>
                                       )}
                                       {manual ? (
