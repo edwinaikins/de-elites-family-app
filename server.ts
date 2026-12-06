@@ -3004,8 +3004,51 @@ app.post("/api/admin/payments/bulk-event", async (req, res) => {
   }
 });
 
+// Shared by the two admin ticket endpoints below. An event_payments row
+// alone isn't enough to know someone's truly fully paid — a member or
+// guest-with-email can have several successful rows (installments), so the
+// real picture is the SAME aggregation getEventPaymentProgress uses
+// everywhere else (the self-service ticket views included). A guest row
+// with no email on file (every manually-logged guest payment — see
+// insertManualEventPayment) has nothing to aggregate against, so it's
+// judged entirely on its own amount vs. its own target_amount instead.
+// Returns null when this payer isn't (yet) fully paid, so neither admin
+// endpoint ever hands out a ticket ahead of the money actually being in.
+async function resolvePayerTicketStatus(event: any, row: any): Promise<{
+  commitmentRowId: string; name: string; tierLabel: string | null; paid: number; target: number | null; checkedInAt: string | null;
+} | null> {
+  const db = getPool();
+  if (row.member_id || row.guest_email) {
+    const identity = row.member_id ? { memberId: row.member_id as string } : { guestEmail: row.guest_email as string };
+    const progress = await getEventPaymentProgress(event, identity);
+    if (!progress.commitmentRowId) return null;
+    const remaining = progress.target !== null ? Math.max(progress.target - progress.paid, 0) : null;
+    if (remaining === null || remaining > 0.01) return null;
+    let name = progress.guestName || row.guest_name || "Guest";
+    if (row.member_id) {
+      const m = await db.query("SELECT full_name FROM member_accounts WHERE id = $1", [row.member_id]);
+      name = m.rows[0]?.full_name || "Member";
+    }
+    const checkedRes = await db.query("SELECT checked_in_at FROM event_payments WHERE id = $1", [progress.commitmentRowId]);
+    return {
+      commitmentRowId: progress.commitmentRowId, name, tierLabel: progress.tierLabel,
+      paid: progress.paid, target: progress.target, checkedInAt: checkedRes.rows[0]?.checked_in_at || null,
+    };
+  }
+  // No member/guest-email identity to aggregate against — this row stands
+  // entirely on its own (true for every manually-logged guest entry).
+  const paid = Number(row.amount);
+  const target = row.target_amount != null ? Number(row.target_amount) : null;
+  const remaining = target !== null ? Math.max(target - paid, 0) : null;
+  if (remaining === null || remaining > 0.01) return null;
+  return {
+    commitmentRowId: row.id, name: row.guest_name || "Guest", tierLabel: row.tier_label || null,
+    paid, target, checkedInAt: row.checked_in_at || null,
+  };
+}
+
 // Admin convenience: pull up (and lazily issue) the QR check-in ticket for
-// any successful event-payment row by its own id — including a guest entry
+// any FULLY PAID event-payment row by its own id — including a guest entry
 // that has no email on file, which is otherwise the only identity the
 // public self-service ticket views (member JWT, or a guest re-typing their
 // email) have to go on. Lets an admin view/download a guest's ticket
@@ -3014,31 +3057,30 @@ app.get("/api/admin/payments/event/:id/ticket", async (req, res) => {
   try {
     const { id } = req.params;
     const db = getPool();
-    const rowRes = await db.query(
-      `SELECT ep.*, ma.full_name AS member_full_name FROM event_payments ep
-       LEFT JOIN member_accounts ma ON ma.id = ep.member_id
-       WHERE ep.id = $1`,
-      [id]
-    );
+    const rowRes = await db.query("SELECT * FROM event_payments WHERE id = $1", [id]);
     const row = rowRes.rows[0];
     if (!row) return res.status(404).json({ success: false, error: "Payment not found." });
     if (row.status !== "success") {
-      return res.status(400).json({ success: false, error: "This payment isn't marked successful yet." });
+      return res.status(400).json({ success: false, error: "This payment isn't marked as successful yet." });
     }
     const event = row.event_id ? await getEventById(row.event_id) : null;
     if (!event || !event.checkInEnabled) {
       return res.status(400).json({ success: false, error: "This event doesn't use QR check-in." });
     }
-    const token = await ensureTicketToken(row.id);
+    const status = await resolvePayerTicketStatus(event, row);
+    if (!status) {
+      return res.status(400).json({ success: false, error: "This person hasn't fully paid yet — no ticket to show." });
+    }
+    const token = await ensureTicketToken(status.commitmentRowId);
     res.json({
       success: true,
       data: {
         token,
-        name: row.member_full_name || row.guest_name || "Guest",
+        name: status.name,
         eventTitle: row.event_title,
-        tierLabel: row.tier_label || null,
-        paid: Number(row.amount),
-        target: row.target_amount != null ? Number(row.target_amount) : null,
+        tierLabel: status.tierLabel,
+        paid: status.paid,
+        target: status.target,
       },
     });
   } catch (error: any) {
@@ -3068,9 +3110,14 @@ app.post("/api/admin/payments/event/:id/undo-checkin", async (req, res) => {
   }
 });
 
-// Every successful event-payment's QR ticket for one event in a single
-// call — for bulk-downloading/distributing tickets ahead of time rather
-// than pulling each one up individually from the Payments table.
+// Every FULLY PAID payer's QR ticket for one event in a single call — for
+// bulk-downloading/distributing tickets ahead of time rather than pulling
+// each one up individually from the Payments table. One entry per distinct
+// payer (a member, or a guest identified by email, can have several
+// successful rows from paying in installments — see
+// resolvePayerTicketStatus), not one per raw event_payments row, and a
+// payer who hasn't actually finished paying is left out entirely rather
+// than handed a ticket early.
 app.get("/api/admin/events/:eventId/tickets", async (req, res) => {
   try {
     const { eventId } = req.params;
@@ -3078,24 +3125,30 @@ app.get("/api/admin/events/:eventId/tickets", async (req, res) => {
     if (!event) return res.status(404).json({ success: false, error: "Event not found." });
     const db = getPool();
     const rowsRes = await db.query(
-      `SELECT ep.id, ep.guest_name, ep.tier_label, ep.amount, ep.target_amount, ep.checked_in_at,
-              ma.full_name AS member_full_name
-       FROM event_payments ep
-       LEFT JOIN member_accounts ma ON ma.id = ep.member_id
-       WHERE ep.event_id = $1 AND ep.status = 'success'
-       ORDER BY ep.created_at ASC`,
+      `SELECT * FROM event_payments WHERE event_id = $1 AND status = 'success' ORDER BY created_at ASC`,
       [eventId]
     );
-    const tickets = [];
+    const tickets: any[] = [];
+    const seenPayers = new Set<string>();
     for (const row of rowsRes.rows) {
-      const token = await ensureTicketToken(row.id);
+      // Dedupe by payer identity — a member or a guest-with-email can have
+      // several successful rows (installments) that all resolve to the
+      // same commitment row via resolvePayerTicketStatus, so only process
+      // each payer once. A guest row with no email has no identity to
+      // dedupe by and is always its own standalone payer.
+      const payerKey = row.member_id ? `m:${row.member_id}` : row.guest_email ? `g:${row.guest_email}` : `row:${row.id}`;
+      if (seenPayers.has(payerKey)) continue;
+      seenPayers.add(payerKey);
+      const status = await resolvePayerTicketStatus(event, row);
+      if (!status) continue; // not fully paid yet — no ticket for them
+      const token = await ensureTicketToken(status.commitmentRowId);
       tickets.push({
-        id: row.id,
-        name: row.member_full_name || row.guest_name || "Guest",
-        tierLabel: row.tier_label || null,
-        paid: Number(row.amount),
-        target: row.target_amount != null ? Number(row.target_amount) : null,
-        checkedIn: !!row.checked_in_at,
+        id: status.commitmentRowId,
+        name: status.name,
+        tierLabel: status.tierLabel,
+        paid: status.paid,
+        target: status.target,
+        checkedIn: !!status.checkedInAt,
         token,
       });
     }
@@ -4423,7 +4476,7 @@ app.post("/api/checkin/verify", async (req, res) => {
 
     const db = getPool();
     const rowRes = await db.query(
-      `SELECT id, member_id, guest_name, guest_email, tier_label, target_amount, checked_in_at
+      `SELECT id, member_id, guest_name, guest_email, amount, tier_label, target_amount, checked_in_at
        FROM event_payments WHERE event_id = $1 AND ticket_token = $2`,
       [eventId, token]
     );
@@ -4432,10 +4485,22 @@ app.post("/api/checkin/verify", async (req, res) => {
 
     // Re-derive current paid/target against this exact payer, in case
     // anything about their payment has changed since the ticket was issued
-    // — this is the same computation a live page would show them.
+    // — this is the same computation a live page would show them. A guest
+    // row with no email on file (every manually-logged guest payment — see
+    // insertManualEventPayment) has no identity to aggregate against, so it
+    // falls back to just this row's own amount/target instead of querying
+    // with a null guestEmail (which would silently match nothing).
     const progress = row.member_id
       ? await getEventPaymentProgress(event, { memberId: row.member_id })
-      : await getEventPaymentProgress(event, { guestEmail: row.guest_email });
+      : row.guest_email
+      ? await getEventPaymentProgress(event, { guestEmail: row.guest_email })
+      : {
+          paid: Number(row.amount),
+          target: row.target_amount != null ? Number(row.target_amount) : null,
+          tierLabel: row.tier_label || null,
+          commitmentRowId: row.id,
+          guestName: row.guest_name,
+        };
     let name = row.guest_name;
     if (row.member_id) {
       const memberRes = await db.query("SELECT full_name FROM member_accounts WHERE id = $1", [row.member_id]);
