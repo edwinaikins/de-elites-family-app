@@ -526,6 +526,31 @@ export interface ExpenditureInput {
   date?: string;
 }
 
+// First General Meeting feedback — submitted anonymously from a standalone
+// public page (/general-meeting), no member account involved. displayName
+// is always null when isAnonymous is true. Any of the four questions may
+// be null (the submit form only requires at least one to be filled).
+export interface GeneralMeetingFeedback {
+  id: string;
+  displayName: string | null;
+  isAnonymous: boolean;
+  expectations: string | null;
+  suggestedPrograms: string | null;
+  concerns: string | null;
+  otherNotes: string | null;
+  submittedAt: string;
+}
+
+// POST /api/general-meeting-feedback
+export interface GeneralMeetingFeedbackInput {
+  displayName?: string;
+  isAnonymous: boolean;
+  expectations?: string;
+  suggestedPrograms?: string;
+  concerns?: string;
+  otherNotes?: string;
+}
+
 // --- Reports (CMS "Reports" tab) ---
 
 export interface CurrencyTotal {

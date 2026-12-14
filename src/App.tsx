@@ -19,6 +19,7 @@ import JoinApplicationModal from './components/JoinApplicationModal';
 import MockPaystackCheckout from './components/MockPaystackCheckout';
 import WelfarePage from './components/WelfarePage';
 import CheckInScanner from './components/CheckInScanner';
+import GeneralMeetingFormPage from './components/GeneralMeetingFormPage';
 import { CmsProvider, useCms } from './context/CmsContext';
 import { MemberAuthProvider } from './context/MemberAuthContext';
 
@@ -139,10 +140,22 @@ function matchCheckInPath(pathname: string): { eventId: string; doorKey: string 
   return match ? { eventId: decodeURIComponent(match[1]), doorKey: decodeURIComponent(match[2]) } : null;
 }
 
+// The First General Meeting feedback form ("/general-meeting") is checked
+// for right alongside the check-in scanner above — same reasoning: public,
+// no login, doesn't need CmsProvider's site-content fetch or
+// MemberAuthProvider.
+function matchGeneralMeetingPath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, '') === '/general-meeting';
+}
+
 export default function App() {
   const checkIn = typeof window !== 'undefined' ? matchCheckInPath(window.location.pathname) : null;
   if (checkIn) {
     return <CheckInScanner eventId={checkIn.eventId} doorKey={checkIn.doorKey} />;
+  }
+
+  if (typeof window !== 'undefined' && matchGeneralMeetingPath(window.location.pathname)) {
+    return <GeneralMeetingFormPage />;
   }
 
   return (

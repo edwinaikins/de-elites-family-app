@@ -660,6 +660,29 @@ async function initDb() {
       `CREATE UNIQUE INDEX IF NOT EXISTS event_rsvps_member_event_unique ON event_rsvps (member_id, event_id);`
     );
 
+    // Open-ended feedback collected for the First General Meeting — "what's
+    // expected of the group next year", program suggestions, concerns, and
+    // a catch-all "anything else". Submitted from a standalone public page
+    // (no login required, see /general-meeting in App.tsx) so it's not tied
+    // to member_accounts at all, even when a name is given — someone could
+    // type their WhatsApp display name rather than their real one, and
+    // that's fine, this is just free text. display_name is null whenever
+    // is_anonymous is true (the submit endpoint enforces that) so an
+    // anonymous submission never carries a name even if the form somehow
+    // sent one.
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS general_meeting_feedback (
+        id TEXT PRIMARY KEY,
+        display_name TEXT,
+        is_anonymous BOOLEAN NOT NULL DEFAULT false,
+        expectations TEXT,
+        suggested_programs TEXT,
+        concerns TEXT,
+        other_notes TEXT,
+        submitted_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `);
+
     for (const sec of SECTIONS) {
       const existing = await db.query("SELECT 1 FROM cms_sections WHERE section = $1", [sec]);
       if (existing.rowCount === 0) {
@@ -1088,6 +1111,79 @@ app.delete("/api/applications/:id", async (req, res) => {
   } catch (error: any) {
     console.error("Failed to delete member application:", error);
     res.status(500).json({ success: false, error: error.message || "Failed to delete application." });
+  }
+});
+
+// --- First General Meeting feedback ---
+// Public (no login) submission form at /general-meeting, collecting four
+// open-ended questions plus an optional name/anonymous choice. See the
+// general_meeting_feedback table comment above for the anonymity rule.
+
+function mapGeneralMeetingFeedbackRow(row: any) {
+  return {
+    id: row.id,
+    displayName: row.display_name,
+    isAnonymous: row.is_anonymous,
+    expectations: row.expectations,
+    suggestedPrograms: row.suggested_programs,
+    concerns: row.concerns,
+    otherNotes: row.other_notes,
+    submittedAt: row.submitted_at,
+  };
+}
+
+app.post("/api/general-meeting-feedback", async (req, res) => {
+  try {
+    const b = req.body || {};
+    const isAnonymous = Boolean(b.isAnonymous);
+    const displayName = !isAnonymous && typeof b.displayName === "string" && b.displayName.trim() ? b.displayName.trim() : null;
+    const expectations = typeof b.expectations === "string" && b.expectations.trim() ? b.expectations.trim() : null;
+    const suggestedPrograms = typeof b.suggestedPrograms === "string" && b.suggestedPrograms.trim() ? b.suggestedPrograms.trim() : null;
+    const concerns = typeof b.concerns === "string" && b.concerns.trim() ? b.concerns.trim() : null;
+    const otherNotes = typeof b.otherNotes === "string" && b.otherNotes.trim() ? b.otherNotes.trim() : null;
+
+    if (!expectations && !suggestedPrograms && !concerns && !otherNotes) {
+      return res.status(400).json({ success: false, error: "Please fill in at least one of the questions before submitting." });
+    }
+
+    const db = getPool();
+    const id = `gmf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const result = await db.query(
+      `INSERT INTO general_meeting_feedback (id, display_name, is_anonymous, expectations, suggested_programs, concerns, other_notes)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [id, displayName, isAnonymous, expectations, suggestedPrograms, concerns, otherNotes]
+    );
+    res.json({ success: true, data: mapGeneralMeetingFeedbackRow(result.rows[0]) });
+  } catch (error: any) {
+    console.error("Failed to submit general meeting feedback:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to submit feedback." });
+  }
+});
+
+// Admin: list all submissions, newest first (NOTE: like the rest of this
+// CMS, admin routes are not server-side authenticated yet — see the note
+// above GET /api/applications).
+app.get("/api/admin/general-meeting-feedback", async (req, res) => {
+  try {
+    const db = getPool();
+    const result = await db.query("SELECT * FROM general_meeting_feedback ORDER BY submitted_at DESC");
+    res.json({ success: true, data: result.rows.map(mapGeneralMeetingFeedbackRow) });
+  } catch (error: any) {
+    console.error("Failed to load general meeting feedback:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to load feedback." });
+  }
+});
+
+app.delete("/api/admin/general-meeting-feedback/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const db = getPool();
+    const result = await db.query("DELETE FROM general_meeting_feedback WHERE id = $1", [id]);
+    if (result.rowCount === 0) return res.status(404).json({ success: false, error: "Submission not found." });
+    res.json({ success: true });
+  } catch (error: any) {
+    console.error("Failed to delete general meeting feedback:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to delete submission." });
   }
 });
 

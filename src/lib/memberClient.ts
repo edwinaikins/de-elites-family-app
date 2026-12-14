@@ -1,4 +1,4 @@
-import { MemberAccount, MemberProfileUpdate, WelfareDuesPayment, EventPayment, MemberBill, EventRsvp, EventRsvpResponse, AdminEventRsvp, PaymentInitResponse, DuesBalance, AdminPaymentRecord, ManualPaymentInput, AdminPaymentUpdate, MemberSignupRequest, Expenditure, ExpenditureInput, DefaultersReport, FinancialSummaryReport, MemberStatementReport } from '../types';
+import { MemberAccount, MemberProfileUpdate, WelfareDuesPayment, EventPayment, MemberBill, EventRsvp, EventRsvpResponse, AdminEventRsvp, PaymentInitResponse, DuesBalance, AdminPaymentRecord, ManualPaymentInput, AdminPaymentUpdate, MemberSignupRequest, Expenditure, ExpenditureInput, DefaultersReport, FinancialSummaryReport, MemberStatementReport, GeneralMeetingFeedback, GeneralMeetingFeedbackInput } from '../types';
 
 async function handleJson<T>(res: Response): Promise<T> {
   const result = await res.json().catch(() => ({}));
@@ -514,6 +514,27 @@ export async function updateExpenditure(id: string, update: ExpenditureInput): P
 
 export async function deleteExpenditure(id: string): Promise<void> {
   const res = await fetch(`/api/admin/expenditures/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  await handleJson(res);
+}
+
+// --- First General Meeting feedback ---
+
+export async function submitGeneralMeetingFeedback(input: GeneralMeetingFeedbackInput): Promise<GeneralMeetingFeedback> {
+  const res = await fetch('/api/general-meeting-feedback', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  return handleJson(res);
+}
+
+export async function fetchGeneralMeetingFeedback(): Promise<GeneralMeetingFeedback[]> {
+  const res = await fetch('/api/admin/general-meeting-feedback');
+  return handleJson(res);
+}
+
+export async function deleteGeneralMeetingFeedback(id: string): Promise<void> {
+  const res = await fetch(`/api/admin/general-meeting-feedback/${encodeURIComponent(id)}`, { method: 'DELETE' });
   await handleJson(res);
 }
 

@@ -6,14 +6,14 @@ import {
   Award, Compass, Image, Calendar, Film,
   X, Check, AlertCircle, LogOut, Pencil,
   UserCheck, Loader2, Mail, Phone, Wallet, Ticket, UserPlus, Download,
-  Receipt, BarChart3, TrendingDown, TrendingUp, QrCode, CheckCircle2, Undo2,
+  Receipt, BarChart3, TrendingDown, TrendingUp, QrCode, CheckCircle2, Undo2, MessageSquare,
 } from 'lucide-react';
 import { useCms } from '../context/CmsContext';
 import { ImageUpload } from './ImageUpload';
 import { BulkMediaUpload } from './BulkMediaUpload';
 import ShareButton from './ShareButton';
 import EventTicketModal, { TicketData } from './EventTicketModal';
-import { Pillar, Leader, GalleryItem, EliteEvent, MediaItem, HeroConfig, CmsUser, MemberApplication, MemberAccount, WelfareDuesPayment, EventPayment, MemberBill, AdminEventRsvp, AdminPaymentRecord, ManualPaymentInput, AdminPaymentUpdate, MemberSignupRequest, Expenditure, DefaultersReport, FinancialSummaryReport, MemberStatementReport } from '../types';
+import { Pillar, Leader, GalleryItem, EliteEvent, MediaItem, HeroConfig, CmsUser, MemberApplication, MemberAccount, WelfareDuesPayment, EventPayment, MemberBill, AdminEventRsvp, AdminPaymentRecord, ManualPaymentInput, AdminPaymentUpdate, MemberSignupRequest, Expenditure, DefaultersReport, FinancialSummaryReport, MemberStatementReport, GeneralMeetingFeedback } from '../types';
 import {
   fetchMemberApplications, updateMemberApplicationStatus, deleteMemberApplication, UploadedMediaItem,
   fetchWhatsAppStatus, fetchWhatsAppGroups, resendApplicationNotifications, WhatsAppStatus,
@@ -28,6 +28,7 @@ import {
   fetchSignupRequests, approveSignupRequest, rejectSignupRequest, deleteSignupRequest,
   fetchExpenditures, createExpenditure, updateExpenditure, deleteExpenditure,
   fetchDefaultersReport, fetchFinancialSummaryReport, fetchMemberStatementReport,
+  fetchGeneralMeetingFeedback, deleteGeneralMeetingFeedback,
 } from '../lib/memberClient';
 
 interface CmsDashboardProps {
@@ -35,7 +36,7 @@ interface CmsDashboardProps {
   onClose: () => void;
 }
 
-type TabType = 'pillars' | 'leaders' | 'gallery' | 'events' | 'hero' | 'users' | 'applications' | 'memberAccounts' | 'payments' | 'signupRequests' | 'expenditure' | 'reports';
+type TabType = 'pillars' | 'leaders' | 'gallery' | 'events' | 'hero' | 'users' | 'applications' | 'memberAccounts' | 'payments' | 'signupRequests' | 'expenditure' | 'reports' | 'generalMeeting';
 
 function currentPeriod(): string {
   const now = new Date();
@@ -228,6 +229,13 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
   const [expenseDateDraft, setExpenseDateDraft] = useState(() => new Date().toISOString().slice(0, 10));
   const [expenseFormSaving, setExpenseFormSaving] = useState(false);
   const [expenseFormError, setExpenseFormError] = useState('');
+
+  // First General Meeting feedback tab — read-only list of public
+  // submissions (no editing, just review/export/delete).
+  const [generalMeetingFeedback, setGeneralMeetingFeedback] = useState<GeneralMeetingFeedback[]>([]);
+  const [generalMeetingLoading, setGeneralMeetingLoading] = useState(false);
+  const [generalMeetingError, setGeneralMeetingError] = useState<string | null>(null);
+  const [deletingFeedbackId, setDeletingFeedbackId] = useState<string | null>(null);
 
   // Reports tab — three on-demand reports sharing one tab via a type
   // selector, each with its own filters/results/loading/error state so
@@ -488,6 +496,46 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
         .finally(() => setExpendituresLoading(false));
     }
   }, [isOpen, activeTab]);
+
+  // Load First General Meeting feedback when that tab is opened
+  React.useEffect(() => {
+    if (isOpen && activeTab === 'generalMeeting') {
+      setGeneralMeetingLoading(true);
+      setGeneralMeetingError(null);
+      fetchGeneralMeetingFeedback()
+        .then(setGeneralMeetingFeedback)
+        .catch((err: any) => setGeneralMeetingError(err.message || 'Failed to load feedback'))
+        .finally(() => setGeneralMeetingLoading(false));
+    }
+  }, [isOpen, activeTab]);
+
+  const handleDeleteGeneralMeetingFeedback = async (id: string) => {
+    if (!window.confirm('Delete this submission? This cannot be undone.')) return;
+    setDeletingFeedbackId(id);
+    try {
+      await deleteGeneralMeetingFeedback(id);
+      setGeneralMeetingFeedback((prev) => prev.filter((f) => f.id !== id));
+    } catch (err: any) {
+      setGeneralMeetingError(err.message || 'Failed to delete submission.');
+    } finally {
+      setDeletingFeedbackId(null);
+    }
+  };
+
+  const handleExportGeneralMeetingFeedback = () => {
+    downloadCsv(
+      `de-elites-general-meeting-feedback-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['Submitted At', 'Name', 'Expectations for Next Year', 'Suggested Programs', 'Concerns', 'Anything Else'],
+      generalMeetingFeedback.map((f) => [
+        new Date(f.submittedAt).toLocaleString(),
+        f.isAnonymous ? 'Anonymous' : f.displayName || '—',
+        f.expectations || '',
+        f.suggestedPrograms || '',
+        f.concerns || '',
+        f.otherNotes || '',
+      ])
+    );
+  };
 
   // Reports tab also needs the member list (for the statement report's
   // member picker) even if the admin never visited Member Accounts first.
@@ -1586,7 +1634,8 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                 { type: 'payments', label: '9. Payments', count: payments.length, desc: 'Reconciliation & Exports' },
                 { type: 'signupRequests', label: '10. Signup Requests', count: signupRequests.filter((r) => r.status === 'pending').length, desc: 'WhatsApp Join Requests' },
                 { type: 'expenditure', label: '11. Expenditure', count: expenditures.length, desc: 'Money Spent' },
-                { type: 'reports', label: '12. Reports', count: 0, desc: 'Defaulters & Financials' }
+                { type: 'reports', label: '12. Reports', count: 0, desc: 'Defaulters & Financials' },
+                { type: 'generalMeeting', label: '13. General Meeting', count: generalMeetingFeedback.length, desc: 'First GM Feedback' }
               ].map((item) => (
                 <button
                   key={item.type}
@@ -1631,7 +1680,7 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
 
               {/* Action and Save buttons */}
               <div className="flex items-center gap-3">
-                {activeTab !== 'pillars' && activeTab !== 'hero' && activeTab !== 'applications' && activeTab !== 'memberAccounts' && activeTab !== 'signupRequests' && activeTab !== 'expenditure' && activeTab !== 'reports' && (
+                {activeTab !== 'pillars' && activeTab !== 'hero' && activeTab !== 'applications' && activeTab !== 'memberAccounts' && activeTab !== 'signupRequests' && activeTab !== 'expenditure' && activeTab !== 'reports' && activeTab !== 'generalMeeting' && (
                   <button
                     onClick={() => {
                       if (activeTab === 'leaders') handleAddLeader();
@@ -1646,7 +1695,7 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                 )}
 
                 {activeTab !== 'applications' && activeTab !== 'memberAccounts' && activeTab !== 'signupRequests' &&
-                 activeTab !== 'expenditure' && activeTab !== 'reports' &&
+                 activeTab !== 'expenditure' && activeTab !== 'reports' && activeTab !== 'generalMeeting' &&
                  activeTab !== 'leaders' && activeTab !== 'gallery' && activeTab !== 'events' && (
                   <button
                     onClick={() => handleSaveSection(activeTab)}
@@ -4549,6 +4598,104 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                           ))}
                         </tbody>
                       </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeTab === 'generalMeeting' && (
+                <div className="flex-1 overflow-y-auto max-w-5xl w-full mx-auto space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-xs text-gray-500">
+                      Submitted at <span className="text-gray-300 font-mono">/general-meeting</span> — share that link in
+                      WhatsApp to collect responses.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleExportGeneralMeetingFeedback}
+                      disabled={generalMeetingFeedback.length === 0}
+                      className="px-4 py-2 border border-gray-800 text-gray-300 font-sans font-black tracking-widest text-[10px] uppercase rounded hover:text-white hover:border-gray-700 transition-colors cursor-pointer disabled:opacity-40 flex items-center gap-2 shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download CSV
+                    </button>
+                  </div>
+
+                  {generalMeetingError && (
+                    <div className="flex items-center gap-2 text-xs text-red-500 bg-red-500/10 border border-red-500/20 p-3 rounded">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{generalMeetingError}</span>
+                    </div>
+                  )}
+
+                  {generalMeetingLoading ? (
+                    <div className="py-16 text-center text-gray-500 text-xs flex flex-col items-center gap-2">
+                      <Loader2 className="w-6 h-6 animate-spin text-luxury-gold/50" />
+                      Loading feedback...
+                    </div>
+                  ) : generalMeetingFeedback.length === 0 ? (
+                    <div className="py-16 text-center text-gray-500 text-xs">
+                      <MessageSquare className="w-8 h-8 text-luxury-gold/25 mx-auto mb-3" />
+                      No feedback submitted yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {generalMeetingFeedback.map((f) => (
+                        <div key={f.id} className="bg-charcoal-card rounded-lg border border-gray-900 p-5 space-y-3">
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <span className="font-display text-sm font-black text-luxury-gold">
+                                {f.isAnonymous ? 'Anonymous' : f.displayName || 'Unnamed'}
+                              </span>
+                              <span className="block text-[10px] text-gray-500 font-mono mt-0.5">
+                                {new Date(f.submittedAt).toLocaleString()}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteGeneralMeetingFeedback(f.id)}
+                              disabled={deletingFeedbackId === f.id}
+                              className="inline-flex items-center justify-center p-1.5 rounded border border-gray-800 text-gray-500 hover:text-red-400 hover:border-red-900/60 hover:bg-red-950/20 transition-colors disabled:opacity-40 shrink-0"
+                              title="Delete submission"
+                            >
+                              {deletingFeedbackId === f.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 size={14} />}
+                            </button>
+                          </div>
+
+                          {f.expectations && (
+                            <div>
+                              <span className="block font-sans text-[9px] font-black uppercase tracking-widest text-gray-500 mb-1">
+                                Expected of the group next year
+                              </span>
+                              <p className="text-xs text-gray-200 whitespace-pre-wrap">{f.expectations}</p>
+                            </div>
+                          )}
+                          {f.suggestedPrograms && (
+                            <div>
+                              <span className="block font-sans text-[9px] font-black uppercase tracking-widest text-gray-500 mb-1">
+                                Suggested programs/events
+                              </span>
+                              <p className="text-xs text-gray-200 whitespace-pre-wrap">{f.suggestedPrograms}</p>
+                            </div>
+                          )}
+                          {f.concerns && (
+                            <div>
+                              <span className="block font-sans text-[9px] font-black uppercase tracking-widest text-gray-500 mb-1">
+                                Concerns
+                              </span>
+                              <p className="text-xs text-gray-200 whitespace-pre-wrap">{f.concerns}</p>
+                            </div>
+                          )}
+                          {f.otherNotes && (
+                            <div>
+                              <span className="block font-sans text-[9px] font-black uppercase tracking-widest text-gray-500 mb-1">
+                                Anything else
+                              </span>
+                              <p className="text-xs text-gray-200 whitespace-pre-wrap">{f.otherNotes}</p>
+                            </div>
+                          )}
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
