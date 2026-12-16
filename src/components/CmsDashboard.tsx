@@ -346,6 +346,22 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
     [currentCmsUser]
   );
 
+  // If the logged-in user's permitted tabs don't include whatever's
+  // currently active — either they just logged in and 'pillars' (the
+  // hardcoded default) isn't one of theirs, or an admin edited their
+  // permissions out from under an open tab — fall back to the first tab
+  // they're actually allowed to see. Declared up here (before the `if
+  // (!isOpen) return null` / `if (!isAuthenticated) return <login />` early
+  // returns further down) because every hook in this component has to run
+  // on every render regardless of those branches, or React throws "Rendered
+  // fewer hooks than expected" the moment isOpen/isAuthenticated flips.
+  React.useEffect(() => {
+    if (isOpen && !canSeeTab(activeTab)) {
+      const firstAllowed = CMS_TAB_DEFS.find((t) => canSeeTab(t.id));
+      if (firstAllowed) setActiveTab(firstAllowed.id);
+    }
+  }, [isOpen, activeTab, canSeeTab]);
+
   // New user credentials state
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -1379,18 +1395,6 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
     sessionStorage.removeItem('cms_authenticated');
     sessionStorage.removeItem('cms_user');
   };
-
-  // If the logged-in user's permitted tabs don't include whatever's
-  // currently active — either they just logged in and 'pillars' (the
-  // hardcoded default) isn't one of theirs, or an admin edited their
-  // permissions out from under an open tab — fall back to the first tab
-  // they're actually allowed to see.
-  React.useEffect(() => {
-    if (isOpen && !canSeeTab(activeTab)) {
-      const firstAllowed = CMS_TAB_DEFS.find((t) => canSeeTab(t.id));
-      if (firstAllowed) setActiveTab(firstAllowed.id);
-    }
-  }, [isOpen, activeTab, canSeeTab]);
 
   const handleDeleteUser = (id: string) => {
     const user = localUsers.find(u => u.id === id);
