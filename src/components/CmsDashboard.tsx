@@ -38,6 +38,29 @@ interface CmsDashboardProps {
 
 type TabType = 'pillars' | 'leaders' | 'gallery' | 'events' | 'hero' | 'users' | 'applications' | 'memberAccounts' | 'payments' | 'signupRequests' | 'expenditure' | 'reports' | 'generalMeeting';
 
+// Static id+label list for every CMS tab, used both by the Users tab's
+// per-account permission checklist and by the sidebar's own visibility
+// filter (CmsUser.allowedTabs). Kept separate from the sidebar's own inline
+// list below (which also carries live counts) since those counts aren't
+// needed here and would mean threading component state into a module-level
+// constant.
+const CMS_TAB_DEFS: { id: TabType; label: string }[] = [
+  { id: 'pillars', label: 'Core Pillars' },
+  { id: 'leaders', label: 'Leadership' },
+  { id: 'gallery', label: 'Legacy Gallery' },
+  { id: 'events', label: 'Upcoming Events' },
+  { id: 'hero', label: 'Hero & Branding' },
+  { id: 'users', label: 'User Accounts' },
+  { id: 'applications', label: 'Applications' },
+  { id: 'memberAccounts', label: 'Member Accounts' },
+  { id: 'payments', label: 'Payments' },
+  { id: 'signupRequests', label: 'Signup Requests' },
+  { id: 'expenditure', label: 'Expenditure' },
+  { id: 'reports', label: 'Reports' },
+  { id: 'generalMeeting', label: 'General Meeting' },
+];
+const ALL_TAB_IDS = CMS_TAB_DEFS.map((t) => t.id);
+
 function currentPeriod(): string {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
@@ -300,11 +323,38 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
+  // The CmsUser object behind the current session, read back from
+  // sessionStorage on refresh — this is what drives tab visibility below
+  // (see canSeeTab). Kept separate from isAuthenticated (a plain boolean)
+  // since that already existed and plenty of code just checks "logged in
+  // at all", not "logged in as whom".
+  const [currentCmsUser, setCurrentCmsUser] = useState<CmsUser | null>(() => {
+    try {
+      const stored = sessionStorage.getItem('cms_user');
+      return stored ? JSON.parse(stored) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  // true (not just non-empty) only when the user's allowedTabs genuinely
+  // excludes a tab; an absent/undefined allowedTabs (every account created
+  // before this feature existed, plus any new account left as "Full
+  // Access") always sees everything.
+  const canSeeTab = React.useCallback(
+    (tabId: string) => !currentCmsUser?.allowedTabs || currentCmsUser.allowedTabs.includes(tabId),
+    [currentCmsUser]
+  );
 
   // New user credentials state
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newUserRole, setNewUserRole] = useState<'admin' | 'moderator'>('moderator');
+  // Which tabs a newly-provisioned (or edited) user can see. Starts at
+  // "everything" so the common case — an admin who doesn't care about
+  // per-tab restriction — needs zero extra clicks.
+  const [newUserAllowedTabs, setNewUserAllowedTabs] = useState<string[]>(ALL_TAB_IDS);
+  const [editingUserId, setEditingUserId] = useState<string | null>(null);
 
   // Initialize local copies when the modal opens. Deliberately keyed ONLY on
   // `isOpen` (not on pillars/leaders/gallery/events/hero/users too, like this
@@ -1315,6 +1365,7 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
     );
     if (found) {
       setIsAuthenticated(true);
+      setCurrentCmsUser(found);
       sessionStorage.setItem('cms_authenticated', 'true');
       sessionStorage.setItem('cms_user', JSON.stringify(found));
     } else {
@@ -1324,9 +1375,22 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
 
   const handleLogout = () => {
     setIsAuthenticated(false);
+    setCurrentCmsUser(null);
     sessionStorage.removeItem('cms_authenticated');
     sessionStorage.removeItem('cms_user');
   };
+
+  // If the logged-in user's permitted tabs don't include whatever's
+  // currently active — either they just logged in and 'pillars' (the
+  // hardcoded default) isn't one of theirs, or an admin edited their
+  // permissions out from under an open tab — fall back to the first tab
+  // they're actually allowed to see.
+  React.useEffect(() => {
+    if (isOpen && !canSeeTab(activeTab)) {
+      const firstAllowed = CMS_TAB_DEFS.find((t) => canSeeTab(t.id));
+      if (firstAllowed) setActiveTab(firstAllowed.id);
+    }
+  }, [isOpen, activeTab, canSeeTab]);
 
   const handleDeleteUser = (id: string) => {
     const user = localUsers.find(u => u.id === id);
@@ -1636,7 +1700,7 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                 { type: 'expenditure', label: '11. Expenditure', count: expenditures.length, desc: 'Money Spent' },
                 { type: 'reports', label: '12. Reports', count: 0, desc: 'Defaulters & Financials' },
                 { type: 'generalMeeting', label: '13. General Meeting', count: generalMeetingFeedback.length, desc: 'First GM Feedback' }
-              ].map((item) => (
+              ].filter((item) => canSeeTab(item.type)).map((item) => (
                 <button
                   key={item.type}
                   onClick={() => setActiveTab(item.type as TabType)}
@@ -2776,35 +2840,57 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                       </div>
 
                       <div className="space-y-2 max-h-[400px] overflow-y-auto pr-1">
-                        {localUsers.map((user) => (
-                          <div
-                            key={user.id}
-                            className="p-3 rounded bg-jet-black border border-gray-850 flex items-center justify-between gap-3 group hover:border-gray-800 transition-colors"
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <div className="w-8 h-8 rounded bg-luxury-gold/15 border border-luxury-gold/30 flex items-center justify-center text-luxury-gold text-xs font-black shrink-0">
-                                {user.role === 'admin' ? 'AD' : 'MD'}
+                        {localUsers.map((user) => {
+                          const restricted = !!user.allowedTabs;
+                          const permissionSummary = !restricted
+                            ? 'Full access'
+                            : `${user.allowedTabs!.length} of ${ALL_TAB_IDS.length} tabs`;
+                          return (
+                            <div
+                              key={user.id}
+                              className="p-3 rounded bg-jet-black border border-gray-850 flex items-center justify-between gap-3 group hover:border-gray-800 transition-colors"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div className="w-8 h-8 rounded bg-luxury-gold/15 border border-luxury-gold/30 flex items-center justify-center text-luxury-gold text-xs font-black shrink-0">
+                                  {user.role === 'admin' ? 'AD' : 'MD'}
+                                </div>
+                                <div className="min-w-0">
+                                  <h4 className="font-display text-xs font-black uppercase text-white truncate">
+                                    {user.username}
+                                  </h4>
+                                  <p className="font-sans text-[9px] text-gray-500 truncate capitalize">
+                                    {user.role} · {permissionSummary}
+                                  </p>
+                                </div>
                               </div>
-                              <div className="min-w-0">
-                                <h4 className="font-display text-xs font-black uppercase text-white truncate">
-                                  {user.username}
-                                </h4>
-                                <p className="font-sans text-[9px] text-gray-500 truncate capitalize">
-                                  {user.role}
-                                </p>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingUserId(user.id);
+                                    setNewUsername(user.username);
+                                    setNewPassword('');
+                                    setNewUserRole(user.role);
+                                    setNewUserAllowedTabs(user.allowedTabs ? [...user.allowedTabs] : ALL_TAB_IDS);
+                                  }}
+                                  className="text-gray-600 hover:text-luxury-gold transition-colors p-1 cursor-pointer"
+                                  title="Edit User Account"
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteUser(user.id)}
+                                  className="text-gray-600 hover:text-red-400 transition-colors p-1 cursor-pointer"
+                                  title="Delete User Account"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
                               </div>
                             </div>
-
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteUser(user.id)}
-                              className="text-gray-600 hover:text-red-400 transition-colors p-1 cursor-pointer"
-                              title="Delete User Account"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
 
@@ -2812,10 +2898,11 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                     <div className="col-span-1 lg:col-span-2 bg-charcoal-card rounded-lg border border-gray-900 p-6 space-y-6">
                       <div>
                         <h4 className="font-display text-sm font-black text-luxury-gold uppercase tracking-widest mb-1">
-                          PROVISION SECURE USER ACCOUNT
+                          {editingUserId ? 'EDIT USER ACCOUNT' : 'PROVISION SECURE USER ACCOUNT'}
                         </h4>
                         <p className="text-[10px] text-gray-500 font-sans">
-                          Grant editing clearance to moderators, chapters leads, or other elite administration.
+                          Grant editing clearance to moderators, chapters leads, or other elite administration, and
+                          choose exactly which tabs below they're allowed to see.
                         </p>
                       </div>
 
@@ -2838,7 +2925,7 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                               type="text"
                               value={newPassword}
                               onChange={(e) => setNewPassword(e.target.value)}
-                              placeholder="Choose secure password..."
+                              placeholder={editingUserId ? 'Leave blank to keep current password' : 'Choose secure password...'}
                               className="bg-jet-black border border-gray-800 rounded px-3 py-2.5 text-xs text-white focus:outline-none focus:border-luxury-gold"
                             />
                           </div>
@@ -2856,33 +2943,129 @@ export default function CmsDashboard({ isOpen, onClose }: CmsDashboardProps) {
                           </select>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!newUsername.trim() || !newPassword.trim()) {
-                              alert('Please provide both username and password.');
-                              return;
-                            }
-                            if (localUsers.some(u => u.username.toLowerCase() === newUsername.trim().toLowerCase())) {
-                              alert('This username is already taken.');
-                              return;
-                            }
-                            const newUser: CmsUser = {
-                              id: `user-${Date.now()}`,
-                              username: newUsername.trim(),
-                              password: newPassword.trim(),
-                              role: newUserRole
-                            };
-                            setLocalUsers(prev => [...prev, newUser]);
-                            setNewUsername('');
-                            setNewPassword('');
-                            setNewUserRole('moderator');
-                            triggerNotification('User account created locally. Remember to click "Save User Section" below to persist changes to the server database.');
-                          }}
-                          className="px-5 py-3 bg-luxury-gold hover:bg-luxury-gold-dark text-black font-sans font-black tracking-widest text-[10px] uppercase rounded transition-colors cursor-pointer"
-                        >
-                          Add User Account
-                        </button>
+                        <div className="flex flex-col gap-2 pt-2 border-t border-gray-900">
+                          <div className="flex items-center justify-between">
+                            <label className="font-sans text-[10px] font-black uppercase tracking-widest text-gray-400">
+                              Visible Tabs ({newUserAllowedTabs.length} of {ALL_TAB_IDS.length} selected)
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => setNewUserAllowedTabs((prev) => (prev.length === ALL_TAB_IDS.length ? [] : ALL_TAB_IDS))}
+                              className="text-[9px] font-black uppercase tracking-widest text-luxury-gold hover:text-luxury-gold-dark cursor-pointer"
+                            >
+                              {newUserAllowedTabs.length === ALL_TAB_IDS.length ? 'Clear All' : 'Select All (Full Access)'}
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                            {CMS_TAB_DEFS.map((tabDef) => {
+                              const checked = newUserAllowedTabs.includes(tabDef.id);
+                              return (
+                                <label
+                                  key={tabDef.id}
+                                  className={`flex items-center gap-2 px-2.5 py-2 rounded border cursor-pointer transition-colors ${
+                                    checked
+                                      ? 'bg-luxury-gold/10 border-luxury-gold/30 text-white'
+                                      : 'bg-jet-black border-gray-800 text-gray-500 hover:border-gray-700'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setNewUserAllowedTabs((prev) =>
+                                        checked ? prev.filter((id) => id !== tabDef.id) : [...prev, tabDef.id]
+                                      )
+                                    }
+                                    className="accent-luxury-gold cursor-pointer"
+                                  />
+                                  <span className="text-[10px] font-bold">{tabDef.label}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                          <p className="text-[9px] text-gray-600 font-sans">
+                            Selecting every tab (or using "Select All") means unrestricted — the same as accounts
+                            created before this feature existed. This only hides tabs in the dashboard UI; it isn't a
+                            server-side permission check.
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!newUsername.trim() || (!editingUserId && !newPassword.trim())) {
+                                alert('Please provide both username and password.');
+                                return;
+                              }
+                              if (newUserAllowedTabs.length === 0) {
+                                alert('Select at least one visible tab (or use "Select All" for full access).');
+                                return;
+                              }
+                              const isFullAccess = newUserAllowedTabs.length === ALL_TAB_IDS.length;
+                              if (
+                                localUsers.some(
+                                  (u) =>
+                                    u.username.toLowerCase() === newUsername.trim().toLowerCase() &&
+                                    u.id !== editingUserId
+                                )
+                              ) {
+                                alert('This username is already taken.');
+                                return;
+                              }
+
+                              if (editingUserId) {
+                                setLocalUsers((prev) =>
+                                  prev.map((u) =>
+                                    u.id === editingUserId
+                                      ? {
+                                          ...u,
+                                          username: newUsername.trim(),
+                                          password: newPassword.trim() ? newPassword.trim() : u.password,
+                                          role: newUserRole,
+                                          allowedTabs: isFullAccess ? undefined : [...newUserAllowedTabs],
+                                        }
+                                      : u
+                                  )
+                                );
+                                triggerNotification('User account updated locally. Remember to click "Save User Section" below to persist changes to the server database.');
+                              } else {
+                                const newUser: CmsUser = {
+                                  id: `user-${Date.now()}`,
+                                  username: newUsername.trim(),
+                                  password: newPassword.trim(),
+                                  role: newUserRole,
+                                  allowedTabs: isFullAccess ? undefined : [...newUserAllowedTabs],
+                                };
+                                setLocalUsers((prev) => [...prev, newUser]);
+                                triggerNotification('User account created locally. Remember to click "Save User Section" below to persist changes to the server database.');
+                              }
+                              setEditingUserId(null);
+                              setNewUsername('');
+                              setNewPassword('');
+                              setNewUserRole('moderator');
+                              setNewUserAllowedTabs(ALL_TAB_IDS);
+                            }}
+                            className="px-5 py-3 bg-luxury-gold hover:bg-luxury-gold-dark text-black font-sans font-black tracking-widest text-[10px] uppercase rounded transition-colors cursor-pointer"
+                          >
+                            {editingUserId ? 'Save Changes' : 'Add User Account'}
+                          </button>
+                          {editingUserId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingUserId(null);
+                                setNewUsername('');
+                                setNewPassword('');
+                                setNewUserRole('moderator');
+                                setNewUserAllowedTabs(ALL_TAB_IDS);
+                              }}
+                              className="px-5 py-3 border border-gray-800 text-gray-400 font-sans font-black tracking-widest text-[10px] uppercase rounded hover:text-white hover:border-gray-700 transition-colors cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="pt-6 border-t border-gray-900 flex items-center justify-between">

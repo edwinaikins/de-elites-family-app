@@ -160,6 +160,16 @@ export interface CmsUser {
   username: string;
   password?: string;
   role: 'admin' | 'moderator';
+  // Which CMS dashboard tabs this login can see, by TabType id (e.g.
+  // 'payments', 'expenditure'). Undefined/omitted means unrestricted — every
+  // tab is visible — which is also what every account created before this
+  // field existed gets, so nobody already in the system loses access.
+  // Enforced client-side only in CmsDashboard.tsx, same as the rest of this
+  // CMS's login gate (see the "not server-side authenticated yet" notes
+  // next to the admin routes in server.ts) — it hides tabs from someone who
+  // doesn't have the password, not from someone who can read the API
+  // directly.
+  allowedTabs?: string[];
 }
 
 // --- Member Portal (accounts, auth, payments) ---
